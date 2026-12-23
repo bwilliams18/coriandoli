@@ -1,7 +1,7 @@
 {
   "name": "coriandoli",
-  "version": "0.1.0",
-  "description": "A confetti engine: WebGPU, WebGL2 and Canvas 2D renderers, 3D paper physics, materials, streamers, a scrubbable timeline and a GPU simulation that piles up.",
+  "version": "0.2.0",
+  "description": "A confetti engine: paper that flutters on turbulent air, mirror foil with HDR glints, rope-physics streamers, a scrubbable timeline and a GPU simulation that piles up, on WebGPU, WebGL2 or Canvas 2D.",
   "type": "module",
   "license": "MIT",
   "sideEffects": [
