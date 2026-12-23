@@ -12,6 +12,8 @@ export interface Burst {
   count: number;
   /** The first `quads` particles are flat pieces; the rest are streamers. */
   quads: number;
+  /** Whether any piece casts a shadow. */
+  shadows: boolean;
   /** Stage-clock time (s) at which this burst's own clock reads zero. */
   start: number;
   /** Particles spawning later than this (s after `start`) are suppressed. */
@@ -30,12 +32,18 @@ export interface Frame {
   /** Stage size in CSS px. */
   width: number;
   height: number;
+  /** Unit vector toward the light. */
+  light: readonly number[];
+  /** How bright a highlight may be on an HDR canvas (1 = white). */
+  headroom: number;
 }
 
 /** @internal */
 export interface RendererInit {
   canvas: AnyCanvas;
   colorSpace: ColorSpace;
+  /** Ask for an HDR canvas where the renderer can provide one. */
+  hdr: boolean;
   atlas: () => AtlasData;
   onLost: () => void;
 }
@@ -47,6 +55,8 @@ export interface Renderer {
   readonly maxSize: number;
   /** True when this renderer advances the simulation itself (on the GPU). */
   readonly simulates: boolean;
+  /** True when the canvas can show highlights brighter than white. */
+  readonly hdr: boolean;
   render(frame: Frame): void;
   /** Free anything held for a burst that has finished. */
   release(burst: Burst): void;

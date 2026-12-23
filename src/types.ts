@@ -93,10 +93,36 @@ export interface ParticleOptions {
   spin?: Range;
   /** Flip speed in revolutions/s (the 3D paper tumble). */
   tumble?: Range;
-  /** Side-to-side flutter amplitude in px. */
+  /**
+   * How strongly the air pushes on the face of a piece (0–1). This is what
+   * makes paper flutter: a tilted piece slides sideways, a face-on piece hangs
+   * in the air and an edge-on piece drops. 0 gives a plain ballistic fall.
+   */
+  flutter?: number;
+  /**
+   * Strength of the turbulent air, in px/s: gusts and eddies that carry
+   * neighbouring pieces together. 0 gives still air.
+   */
+  turbulence?: number;
+  /** Size of the gusts and eddies: 2 makes them twice as wide, 0.5 half. Default 1. */
+  turbulenceScale?: number;
+  /** How fast the air churns: 0 freezes the pattern, 2 doubles its pace. Default 1. */
+  turbulenceSpeed?: number;
+  /** An extra, purely sinusoidal side-to-side sway, in px. */
   sway?: Range;
-  /** Flutter frequency in Hz. */
+  /** Sway frequency in Hz. */
   swayFrequency?: Range;
+  /** How curled each piece of paper is, in radians, so highlights roll across it. */
+  bend?: Range;
+  /**
+   * Darkness of the soft shadow a piece casts on the surface it lands on
+   * (0–1). Only pieces that land (`landOn`, or `simulate`) cast one.
+   */
+  shadow?: number;
+  /** Size of that shadow relative to the piece. Default 1. */
+  shadowSize?: number;
+  /** Brightness of highlights, glints and reflections. Default 1; 0 is matte. */
+  shine?: number;
   /** Strength of the light/dark shading as a piece flips (0–1). */
   shading?: number;
   /** Disable the 3D tumble and shading: particles stay face-on. */
@@ -195,6 +221,19 @@ export interface StageOptions {
   simulation?: SimulationOptions;
   /** `'auto'` (default) uses Display-P3 on wide-gamut screens. */
   colorSpace?: 'auto' | ColorSpace;
+  /**
+   * Let highlights on foil, holo and glitter shine brighter than white on HDR
+   * displays. `'auto'` (default) turns it on where the display and renderer
+   * support it (WebGPU only).
+   */
+  hdr?: boolean | 'auto';
+  /** How many times brighter than white an HDR highlight may be. Default 3. */
+  hdrHeadroom?: number;
+  /**
+   * Where the light comes from, in degrees round the screen: 90 is straight
+   * above, 180 from the left, 0 from the right. Default 120 (up and to the left).
+   */
+  light?: number;
   /** Cap on device pixel ratio. Default: 2. */
   maxPixelRatio?: number;
   /** Defaults applied to every burst and emitter on this stage. */
@@ -220,10 +259,13 @@ export interface SimulationOptions {
   /** Elements pieces collide with. Re-measured every frame, so they can move. */
   colliders?: readonly Element[];
   /**
-   * Let the pointer sweep pieces around. `true` (default) uses a 90 px
-   * radius; pass an object to tune it, or `false` to disable.
+   * Let the pointer stir the air: moving it leaves a wake that carries pieces
+   * along and curls them aside. `true` (default) uses a 90 px radius; pass an
+   * object to tune it, or `false` to disable.
    */
   pointer?: boolean | { radius?: number; strength?: number };
+  /** How hard each burst shoves the air outward. Default 1; 0 turns it off. */
+  blast?: number;
   /** Bounciness on impact, 0–1. Default 0.2. */
   restitution?: number;
   /** How quickly sliding pieces stop, 0–1. Default 0.5. */

@@ -24,6 +24,13 @@ export interface Confetti {
   streamers(options?: BurstOptions): ConfettiHandle;
   /** Simulated confetti that heaps up and reacts to the pointer. */
   pile(options?: EmitOptions): ConfettiHandle;
+  foil(options?: BurstOptions): ConfettiHandle;
+  glitter(options?: BurstOptions): ConfettiHandle;
+  flutter(options?: EmitOptions): ConfettiHandle;
+  gale(options?: EmitOptions): ConfettiHandle;
+  popper(options?: BurstOptions): ConfettiHandle;
+  goldRain(options?: EmitOptions): ConfettiHandle;
+  finale(options?: BurstOptions): ConfettiHandle;
   /** Choreograph several effects and cues on one clock. */
   sequence(steps: readonly presets.SequenceStep[]): ConfettiHandle;
   /** Create a separate stage, for example one confined to an element. */
@@ -60,6 +67,13 @@ export const confetti: Confetti = Object.assign(
     stream: (options?: EmitOptions) => presets.stream(defaultStage(), options),
     streamers: (options?: BurstOptions) => presets.streamers(defaultStage(), options),
     pile: (options?: EmitOptions) => presets.pile(defaultStage(), options),
+    foil: (options?: BurstOptions) => presets.foil(defaultStage(), options),
+    glitter: (options?: BurstOptions) => presets.glitter(defaultStage(), options),
+    flutter: (options?: EmitOptions) => presets.flutter(defaultStage(), options),
+    gale: (options?: EmitOptions) => presets.gale(defaultStage(), options),
+    popper: (options?: BurstOptions) => presets.popper(defaultStage(), options),
+    goldRain: (options?: EmitOptions) => presets.goldRain(defaultStage(), options),
+    finale: (options?: BurstOptions) => presets.finale(defaultStage(), options),
     sequence: (steps: readonly presets.SequenceStep[]) => presets.sequence(defaultStage(), steps),
     create: createConfetti,
     configure(options: StageOptions) {

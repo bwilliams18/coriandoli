@@ -1,18 +1,27 @@
 import { RIBBON_SEGMENTS, STATE_STRIDE, STRIDE } from '../particles';
 import { WGSL } from '../shaders/core';
 import { CELL, MIP_LEVELS } from '../shapes';
-import { SIM_UNIFORM_SIZE, SIM_WGSL } from '../sim/gpu';
-import { CELL_CAPACITY, MAX_CELLS, SIM_DT, gridFor, type SimPool } from '../sim/pool';
+import { SIM_BOXES_AT, SIM_PUFFS_AT, SIM_UNIFORM_SIZE, SIM_WGSL } from '../sim/gpu';
+import { CELL_CAPACITY, MAX_CELLS, MAX_PUFFS, PUFF_STRIDE, SIM_DT, gridFor, type SimPool } from '../sim/pool';
+import { ROPE_VERTEX } from '../sim/rope';
 import type { ColorSpace } from '../types';
 import type { Burst, Frame, Renderer, RendererInit } from './renderer';
+
+/** The render pipelines, which depend on the canvas format (SDR or HDR). */
+interface Pipes {
+  quads: GPURenderPipeline;
+  ribbons: GPURenderPipeline;
+  simQuads: GPURenderPipeline;
+  shadows: GPURenderPipeline;
+  simShadows: GPURenderPipeline;
+  ropes: GPURenderPipeline;
+}
 
 interface Shared {
   device: GPUDevice;
   format: GPUTextureFormat;
   layout: GPUBindGroupLayout;
-  quads: GPURenderPipeline;
-  ribbons: GPURenderPipeline;
-  simQuads: GPURenderPipeline;
+  pipes: (format: GPUTextureFormat) => Promise<Pipes>;
   simLayout: GPUBindGroupLayout;
   bin: GPUComputePipeline;
   integrate: GPUComputePipeline;
@@ -38,12 +47,10 @@ interface SimGPU {
   /** [read A write B, read B write A] */
   step: [GPUBindGroup, GPUBindGroup];
   current: 0 | 1;
-  renderUniforms: GPUBuffer;
-  renderBind: GPUBindGroup | null;
-  atlasView: GPUTextureView | null;
 }
 
-const UNIFORM_SIZE = 32;
+const UNIFORM_SIZE = 48;
+/** How far above white highlights may go on an HDR canvas. */
 let shared: Promise<Shared | null> | null = null;
 
 async function init(): Promise<Shared | null> {
@@ -79,7 +86,12 @@ async function init(): Promise<Shared | null> {
     stepMode: 'instance',
     attributes: attributes(STATE_STRIDE / 4, STRIDE / 4),
   };
-  const render = (vertex: string, fragment: string, buffers: GPUVertexBufferLayout[]) =>
+  const rope: GPUVertexBufferLayout = {
+    arrayStride: ROPE_VERTEX * 4,
+    stepMode: 'vertex',
+    attributes: attributes(ROPE_VERTEX / 4, 0),
+  };
+  const render = (format: GPUTextureFormat, vertex: string, fragment: string, buffers: GPUVertexBufferLayout[]) =>
     device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       vertex: { module, entryPoint: vertex, buffers },
@@ -109,22 +121,37 @@ async function init(): Promise<Shared | null> {
       compute: { module: simModule, entryPoint },
     });
 
-  const [quads, ribbons, simQuads, bin, integrate] = await Promise.all([
-    render('vsQuad', 'fsQuad', [params]),
-    render('vsRibbon', 'fsRibbon', [params]),
-    render('vsSim', 'fsQuad', [params, state]),
-    compute('bin'),
-    compute('integrate'),
-  ]);
+  const sets = new Map<GPUTextureFormat, Promise<Pipes>>();
+  const pipes = (target: GPUTextureFormat) => {
+    let set = sets.get(target);
+    if (!set) {
+      set = Promise.all([
+        render(target, 'vsQuad', 'fsQuad', [params]),
+        render(target, 'vsRibbon', 'fsRibbon', [params]),
+        render(target, 'vsSim', 'fsQuad', [params, state]),
+        render(target, 'vsShadow', 'fsShadow', [params]),
+        render(target, 'vsSimShadow', 'fsShadow', [params, state]),
+        render(target, 'vsRope', 'fsRibbon', [rope]),
+      ]).then(([quads, ribbons, simQuads, shadows, simShadows, ropes]) => ({
+        quads,
+        ribbons,
+        simQuads,
+        shadows,
+        simShadows,
+        ropes,
+      }));
+      sets.set(target, set);
+    }
+    return set;
+  };
+  const [bin, integrate] = await Promise.all([compute('bin'), compute('integrate'), pipes(format)]);
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
 
   const result: Shared = {
     device,
     format,
     layout,
-    quads,
-    ribbons,
-    simQuads,
+    pipes,
     simLayout,
     bin,
     integrate,
@@ -160,13 +187,40 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
 
   const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
   if (!context) return null;
-  context.configure({ device, format: gpu.format, alphaMode: 'premultiplied', colorSpace });
+  // HDR: a float canvas whose values above 1 are shown brighter than white.
+  // Not every browser has it, so ask, then check what was actually granted.
+  let hdr = false;
+  let format = gpu.format;
+  if (options.hdr) {
+    try {
+      context.configure({
+        device,
+        format: 'rgba16float',
+        alphaMode: 'premultiplied',
+        colorSpace,
+        toneMapping: { mode: 'extended' },
+      } as GPUCanvasConfiguration);
+      const granted = (context as unknown as { getConfiguration?: () => { toneMapping?: { mode?: string } } | null })
+        .getConfiguration?.();
+      hdr = granted?.toneMapping?.mode === 'extended';
+    } catch {
+      hdr = false;
+    }
+  }
+  if (hdr) format = 'rgba16float';
+  else context.configure({ device, format, alphaMode: 'premultiplied', colorSpace });
+  const pipes = await gpu.pipes(format);
   gpu.lost.add(options.onLost);
 
   const uniformData = new Float32Array(UNIFORM_SIZE / 4);
   const simUniformData = new Float32Array(SIM_UNIFORM_SIZE / 4);
   const live = new Set<Burst>();
   let sim: SimGPU | null = null;
+  // Uniforms shared by everything drawn on the stage clock (simulated pieces, streamers).
+  const stageUniforms = device.createBuffer({ size: UNIFORM_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  let stageBind: GPUBindGroup | null = null;
+  let stageView: GPUTextureView | null = null;
+  let ropeBuffer: GPUBuffer | null = null;
 
   /** Upload the shape atlas with a hand-built mip chain (WebGPU has no generateMipmap). */
   function atlasView(): { view: GPUTextureView; cols: number } {
@@ -215,13 +269,18 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
       ],
     });
 
-  function writeUniforms(buffer: GPUBuffer, frame: Frame, time: number, cutoff: number, cols: number) {
+  function writeUniforms(buffer: GPUBuffer, frame: Frame, time: number, cutoff: number, cols: number, floorY = 1e9) {
     uniformData[0] = frame.width;
     uniformData[1] = frame.height;
     uniformData[2] = time;
     uniformData[3] = cutoff;
     uniformData[4] = cols;
     uniformData[5] = 1;
+    uniformData[6] = hdr ? Math.max(1, frame.headroom) : 1;
+    uniformData[7] = floorY;
+    uniformData[8] = frame.light[0]!;
+    uniformData[9] = frame.light[1]!;
+    uniformData[10] = frame.light[2]!;
     device.queue.writeBuffer(buffer, 0, uniformData);
   }
 
@@ -260,7 +319,7 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
 
   function destroySim() {
     if (!sim) return;
-    for (const buffer of [sim.params, ...sim.state, sim.counts, sim.cells, sim.uniforms, sim.renderUniforms]) {
+    for (const buffer of [sim.params, ...sim.state, sim.counts, sim.cells, sim.uniforms]) {
       buffer.destroy();
     }
     sim = null;
@@ -296,9 +355,6 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
         uniforms,
         step: [step(0), step(1)],
         current: 0,
-        renderUniforms: buffer(UNIFORM_SIZE, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-        renderBind: null,
-        atlasView: null,
       };
       pool.writes = [[0, pool.capacity]]; // a fresh GPU copy needs everything
     }
@@ -326,22 +382,18 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
     u[0] = env.width;
     u[1] = env.height;
     u[3] = SIM_DT;
-    u[4] = env.pointerX;
-    u[5] = env.pointerY;
-    u[6] = env.pointerVX;
-    u[7] = env.pointerVY;
-    u[8] = env.pointerRadius;
-    u[9] = env.pointerStrength;
-    u[10] = env.pointerActive ? 1 : 0;
-    u[12] = env.floor ? 1 : 0;
-    u[13] = env.walls ? 1 : 0;
-    u[14] = env.restitution;
-    u[15] = env.friction;
-    u[16] = grid.cell;
-    u[17] = grid.cols;
-    u[18] = grid.rows;
-    u[19] = env.boxCount;
-    u.set(env.boxes, 20);
+    u[4] = env.floor ? 1 : 0;
+    u[5] = env.walls ? 1 : 0;
+    u[6] = env.restitution;
+    u[7] = env.friction;
+    u[8] = grid.cell;
+    u[9] = grid.cols;
+    u[10] = grid.rows;
+    u[11] = env.boxCount;
+    u[12] = Math.min(env.puffCount, MAX_PUFFS);
+    u.set(env.boxes, SIM_BOXES_AT);
+    // Each puff is two vec4s: position + air velocity, then birth, radius, blast.
+    u.set(env.puffs.subarray(0, MAX_PUFFS * PUFF_STRIDE), SIM_PUFFS_AT);
     const groups = Math.ceil(pool.capacity / 64);
     // One submission per substep: each needs its own time and a cleared grid.
     for (let i = pool.steps; i > 0; i--) {
@@ -366,6 +418,7 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
     kind: 'webgpu',
     maxSize: device.limits.maxTextureDimension2D,
     simulates: true,
+    hdr,
     render(frame: Frame) {
       if (!canvas.width || !canvas.height) return;
       let target: GPUTexture;
@@ -375,9 +428,12 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
         return; // device lost mid-frame; the lost handler takes over
       }
       const pool = frame.sim;
-      const g = pool ? prepareSim(pool) : null;
-      if (pool && g && pool.steps) stepSim(pool, g);
-      if (!pool) destroySim();
+      const pieces = pool && frame.clock < pool.pieceEnd ? pool : null;
+      const g = pieces ? prepareSim(pieces) : null;
+      if (pieces && g && pieces.steps) stepSim(pieces, g);
+      if (pool) pool.steps = 0;
+      if (!pieces) destroySim();
+      const ropes = pool?.meshVertices ?? 0;
 
       const atlas = frame.bursts.length || pool ? atlasView() : null;
       const encoder = device.createCommandEncoder();
@@ -387,32 +443,66 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
         ],
       });
       if (atlas) {
+        if (pool) {
+          if (stageView !== atlas.view) {
+            stageView = atlas.view;
+            stageBind = bind(stageUniforms, atlas.view);
+          }
+          writeUniforms(stageUniforms, frame, frame.clock, 0, atlas.cols, pool.env.floor ? frame.height : 1e9);
+        }
+        // Shadows lie on the page, so they go down before anything that casts them.
         for (const burst of frame.bursts) {
           if (!burst.count) continue;
           const b = prepare(burst, atlas.view);
           writeUniforms(b.uniforms, frame, frame.clock - burst.start, burst.cutoff, atlas.cols);
+          if (!burst.shadows || !burst.quads) continue;
+          pass.setPipeline(pipes.shadows);
+          pass.setBindGroup(0, b.bindGroup);
+          pass.setVertexBuffer(0, b.vertices);
+          pass.draw(4, burst.quads);
+        }
+        if (g && pieces!.shadows) {
+          pass.setPipeline(pipes.simShadows);
+          pass.setBindGroup(0, stageBind);
+          pass.setVertexBuffer(0, g.params);
+          pass.setVertexBuffer(1, g.state[g.current]);
+          pass.draw(4, g.capacity);
+        }
+        for (const burst of frame.bursts) {
+          if (!burst.count) continue;
+          const b = burst.gpu as BurstGPU;
           pass.setBindGroup(0, b.bindGroup);
           pass.setVertexBuffer(0, b.vertices);
           if (burst.quads) {
-            pass.setPipeline(gpu.quads);
+            pass.setPipeline(pipes.quads);
             pass.draw(4, burst.quads);
           }
           if (burst.count > burst.quads) {
-            pass.setPipeline(gpu.ribbons);
+            pass.setPipeline(pipes.ribbons);
             pass.draw((RIBBON_SEGMENTS + 1) * 2, burst.count - burst.quads, 0, burst.quads);
           }
         }
         if (g) {
-          if (g.atlasView !== atlas.view) {
-            g.atlasView = atlas.view;
-            g.renderBind = bind(g.renderUniforms, atlas.view);
-          }
-          writeUniforms(g.renderUniforms, frame, frame.clock, 0, atlas.cols);
-          pass.setPipeline(gpu.simQuads);
-          pass.setBindGroup(0, g.renderBind);
+          pass.setPipeline(pipes.simQuads);
+          pass.setBindGroup(0, stageBind);
           pass.setVertexBuffer(0, g.params);
           pass.setVertexBuffer(1, g.state[g.current]);
           pass.draw(4, g.capacity);
+        }
+        if (pool && ropes) {
+          const bytes = ropes * ROPE_VERTEX * 4;
+          if (!ropeBuffer || ropeBuffer.size < bytes) {
+            ropeBuffer?.destroy();
+            ropeBuffer = device.createBuffer({
+              size: pool.mesh.byteLength,
+              usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+            });
+          }
+          device.queue.writeBuffer(ropeBuffer, 0, pool.mesh as Float32Array<ArrayBuffer>, 0, ropes * ROPE_VERTEX);
+          pass.setPipeline(pipes.ropes);
+          pass.setBindGroup(0, stageBind);
+          pass.setVertexBuffer(0, ropeBuffer);
+          pass.draw(ropes);
         }
       }
       pass.end();
@@ -422,6 +512,8 @@ export async function createWebGPURenderer(options: RendererInit): Promise<Rende
     destroy() {
       for (const burst of [...live]) release(burst);
       destroySim();
+      stageUniforms.destroy();
+      ropeBuffer?.destroy();
       gpu.lost.delete(options.onLost);
       try {
         context.unconfigure();

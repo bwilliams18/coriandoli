@@ -1,11 +1,13 @@
 import { RIBBON_SEGMENTS, STATE_STRIDE, STRIDE } from '../particles';
 import { GLSL } from '../shaders/core';
+import { ROPE_VERTEX } from '../sim/rope';
 import type { Burst, Frame, Renderer, RendererInit } from './renderer';
 
 interface Program {
   program: WebGLProgram;
   u0: WebGLUniformLocation | null;
   u1: WebGLUniformLocation | null;
+  u2: WebGLUniformLocation | null;
 }
 
 interface BurstGL {
@@ -58,13 +60,16 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
       console.warn('[coriandoli] WebGL2 program failed to link.', gl!.getProgramInfoLog(program));
       return null;
     }
-    return { program, u0: gl!.getUniformLocation(program, 'u0'), u1: gl!.getUniformLocation(program, 'u1') };
+    return { program, u0: gl!.getUniformLocation(program, 'u0'), u1: gl!.getUniformLocation(program, 'u1'), u2: gl!.getUniformLocation(program, 'u2') };
   }
 
   const quads = compile(GLSL.quadVertex, GLSL.quadFragment);
   const ribbons = compile(GLSL.ribbonVertex, GLSL.ribbonFragment);
   const simQuads = compile(GLSL.simVertex, GLSL.quadFragment);
-  if (!quads || !ribbons || !simQuads) return null;
+  const shadows = compile(GLSL.shadowVertex, GLSL.shadowFragment);
+  const simShadows = compile(GLSL.simShadowVertex, GLSL.shadowFragment);
+  const ropes = compile(GLSL.ropeVertex, GLSL.ribbonFragment);
+  if (!quads || !ribbons || !simQuads || !shadows || !simShadows || !ropes) return null;
 
   const onLost = (event: Event) => {
     event.preventDefault();
@@ -81,6 +86,7 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
   let cols = 1;
   const live = new Set<Burst>();
   let sim: { capacity: number; params: WebGLBuffer; state: WebGLBuffer; vao: WebGLVertexArrayObject } | null = null;
+  let rope: { buffer: WebGLBuffer; vao: WebGLVertexArrayObject } | null = null;
 
   function useAtlas() {
     const atlas = init.atlas();
@@ -142,10 +148,11 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
     live.delete(burst);
   }
 
-  function use(p: Program, frame: Frame, time: number, cutoff: number) {
+  function use(p: Program, frame: Frame, time: number, cutoff: number, floorY = 1e9) {
     gl!.useProgram(p.program);
     gl!.uniform4f(p.u0, frame.width, frame.height, time, cutoff);
-    gl!.uniform4f(p.u1, cols, 1, 0, 0);
+    gl!.uniform4f(p.u1, cols, 1, 1, floorY);
+    gl!.uniform4f(p.u2, frame.light[0]!, frame.light[1]!, frame.light[2]!, 0);
   }
 
   function destroySim() {
@@ -156,18 +163,67 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
     sim = null;
   }
 
+  function destroyRope() {
+    if (!rope) return;
+    gl!.deleteBuffer(rope.buffer);
+    gl!.deleteVertexArray(rope.vao);
+    rope = null;
+  }
+
   return {
     kind: 'webgl2',
     maxSize: Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number, 8192),
     simulates: false,
+    hdr: false,
     render(frame: Frame) {
       if (gl.isContextLost()) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT);
       const pool = frame.sim;
-      if (!pool) destroySim();
+      const pieces = pool && frame.clock < pool.pieceEnd ? pool : null;
+      if (!pieces) destroySim();
+      if (!pool?.meshVertices) destroyRope();
       if (!frame.bursts.length && !pool) return;
       useAtlas();
+      const floorY = pool?.env.floor ? frame.height : 1e9;
+
+      if (pieces) {
+        if (sim && sim.capacity !== pieces.capacity) destroySim();
+        if (!sim) {
+          const params = gl.createBuffer()!;
+          const state = gl.createBuffer()!;
+          const array = gl.createVertexArray()!;
+          gl.bindVertexArray(array);
+          gl.bindBuffer(gl.ARRAY_BUFFER, params);
+          gl.bufferData(gl.ARRAY_BUFFER, pieces.params, gl.DYNAMIC_DRAW);
+          attributes(STRIDE / 4, 0, STRIDE * 4, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, state);
+          attributes(STATE_STRIDE / 4, STRIDE / 4, STATE_STRIDE * 4, 0);
+          sim = { capacity: pieces.capacity, params, state, vao: array };
+        } else {
+          gl.bindBuffer(gl.ARRAY_BUFFER, sim.params);
+          for (const [first, count] of pieces.writes) {
+            gl.bufferSubData(gl.ARRAY_BUFFER, first * STRIDE * 4, pieces.params, first * STRIDE, count * STRIDE);
+          }
+        }
+        pieces.writes.length = 0;
+        // State is integrated on the CPU on this tier, so it is re-uploaded every frame.
+        gl.bindBuffer(gl.ARRAY_BUFFER, sim.state);
+        gl.bufferData(gl.ARRAY_BUFFER, pieces.state, gl.DYNAMIC_DRAW);
+      }
+
+      // Shadows lie on the page, so they go down before anything that casts them.
+      for (const burst of frame.bursts) {
+        if (!burst.count || !burst.shadows || !burst.quads) continue;
+        use(shadows, frame, frame.clock - burst.start, burst.cutoff);
+        gl.bindVertexArray(prepare(burst).quads);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, burst.quads);
+      }
+      if (pieces && sim && pieces.shadows) {
+        use(simShadows, frame, frame.clock, 0, floorY);
+        gl.bindVertexArray(sim.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, pieces.capacity);
+      }
 
       for (const burst of frame.bursts) {
         if (!burst.count) continue;
@@ -185,32 +241,29 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
         }
       }
 
-      if (pool) {
-        if (sim && sim.capacity !== pool.capacity) destroySim();
-        if (!sim) {
-          const params = gl.createBuffer()!;
-          const state = gl.createBuffer()!;
+      if (pieces && sim) {
+        use(simQuads, frame, frame.clock, 0, floorY);
+        gl.bindVertexArray(sim.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, pieces.capacity);
+      }
+
+      if (pool?.meshVertices) {
+        if (!rope) {
+          const buffer = gl.createBuffer()!;
           const array = gl.createVertexArray()!;
           gl.bindVertexArray(array);
-          gl.bindBuffer(gl.ARRAY_BUFFER, params);
-          gl.bufferData(gl.ARRAY_BUFFER, pool.params, gl.DYNAMIC_DRAW);
-          attributes(STRIDE / 4, 0, STRIDE * 4, 0);
-          gl.bindBuffer(gl.ARRAY_BUFFER, state);
-          attributes(STATE_STRIDE / 4, STRIDE / 4, STATE_STRIDE * 4, 0);
-          sim = { capacity: pool.capacity, params, state, vao: array };
-        } else {
-          gl.bindBuffer(gl.ARRAY_BUFFER, sim.params);
-          for (const [first, count] of pool.writes) {
-            gl.bufferSubData(gl.ARRAY_BUFFER, first * STRIDE * 4, pool.params, first * STRIDE, count * STRIDE);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+          for (let i = 0; i < ROPE_VERTEX / 4; i++) {
+            gl.enableVertexAttribArray(i);
+            gl.vertexAttribPointer(i, 4, gl.FLOAT, false, ROPE_VERTEX * 4, i * 16);
           }
+          rope = { buffer, vao: array };
         }
-        pool.writes.length = 0;
-        // State is integrated on the CPU on this tier, so it is re-uploaded every frame.
-        gl.bindBuffer(gl.ARRAY_BUFFER, sim.state);
-        gl.bufferData(gl.ARRAY_BUFFER, pool.state, gl.DYNAMIC_DRAW);
-        use(simQuads, frame, frame.clock, 0);
-        gl.bindVertexArray(sim.vao);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, pool.capacity);
+        gl.bindBuffer(gl.ARRAY_BUFFER, rope.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, pool.mesh, gl.DYNAMIC_DRAW, 0, pool.meshVertices * ROPE_VERTEX);
+        use(ropes, frame, frame.clock, 0);
+        gl.bindVertexArray(rope.vao);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, pool.meshVertices);
       }
       gl.bindVertexArray(null);
     },
@@ -219,6 +272,7 @@ export function createWebGL2Renderer(init: RendererInit): Renderer | null {
       canvas.removeEventListener('webglcontextlost', onLost);
       for (const burst of [...live]) release(burst);
       destroySim();
+      destroyRope();
       gl.deleteTexture(texture);
       gl.getExtension('WEBGL_lose_context')?.loseContext();
     },

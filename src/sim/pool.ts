@@ -1,11 +1,23 @@
+import { AIR, airFlow } from '../air';
 import {
+  AIR_SCALE,
+  AIR_SPEED,
   AX,
+  AXIS_X,
+  AXIS_Y,
+  AXIS_Z,
   AY,
   DELAY,
   DRAG,
+  FLUTTER,
   LIFE,
   OX,
   OY,
+  QW,
+  QX,
+  QY,
+  QZ,
+  SHADOW,
   SPHASE,
   SREST,
   STATE_STRIDE,
@@ -15,14 +27,19 @@ import {
   SX,
   SY,
   TUMBLE,
+  TURB,
   VX,
   VY,
   W,
 } from '../particles';
+import type { Rope } from './rope';
 
 // The stateful simulation. Unlike the analytic engine, these pieces are
 // integrated step by step, so they can collide with the floor, with boxes,
-// and with pieces that have already come to rest, and be swept by the pointer.
+// and with pieces that have already come to rest. They also feel the air
+// properly: drag is measured against moving air (turbulence, the wake of the
+// pointer, the blast of a burst) and is far stronger face-on than edge-on,
+// which is what makes paper flutter, glide and stall.
 //
 // One pool per stage holds every simulated piece, so separate bursts pile on
 // each other. This file is the reference implementation, used on the WebGL2
@@ -42,6 +59,12 @@ export const RADIUS = 0.36;
 export const OVERLAP = 0.9;
 /** A piece counts as resting (and as an obstacle to others) above this. */
 export const REST_SOLID = 0.15;
+/** Disturbances in the air (pointer wake, burst blasts) alive at once. */
+export const MAX_PUFFS = 12;
+/** Floats per puff: x, y, air velocity x, y, birth time, radius, outward blast speed, unused. */
+export const PUFF_STRIDE = 8;
+/** Seconds a puff takes to die away. */
+export const PUFF_LIFE = 1.6;
 
 export interface SimEnv {
   /** Stage size in px. */
@@ -54,13 +77,9 @@ export interface SimEnv {
   /** Axis-aligned boxes as x0, y0, x1, y1. */
   boxes: Float32Array;
   boxCount: number;
-  pointerX: number;
-  pointerY: number;
-  pointerVX: number;
-  pointerVY: number;
-  pointerRadius: number;
-  pointerStrength: number;
-  pointerActive: boolean;
+  /** Moving air, `PUFF_STRIDE` floats each. */
+  puffs: Float32Array;
+  puffCount: number;
 }
 
 export interface SimPool {
@@ -78,8 +97,17 @@ export interface SimPool {
   generation: Uint32Array;
   /** Largest collision radius seen, which sets the grid cell size. */
   maxRadius: number;
-  /** Stage-clock time at which the last piece dies. */
+  /** Stage-clock time at which the last piece or streamer dies. */
   end: number;
+  /** Stage-clock time at which the last flat piece dies. */
+  pieceEnd: number;
+  /** Whether any piece in the pool casts a shadow. */
+  shadows: boolean;
+  /** Simulated streamers (always integrated on the CPU). */
+  ropes: Rope[];
+  /** The streamers laid out as one triangle strip, rebuilt every frame. */
+  mesh: Float32Array;
+  meshVertices: number;
   /** Simulation time already integrated. */
   time: number;
   /** Substeps the renderer should run this frame (GPU tier). */
@@ -96,13 +124,8 @@ export function createEnv(): SimEnv {
     friction: 0.5,
     boxes: new Float32Array(MAX_BOXES * 4),
     boxCount: 0,
-    pointerX: 0,
-    pointerY: 0,
-    pointerVX: 0,
-    pointerVY: 0,
-    pointerRadius: 90,
-    pointerStrength: 1,
-    pointerActive: false,
+    puffs: new Float32Array(MAX_PUFFS * PUFF_STRIDE),
+    puffCount: 0,
   };
 }
 
@@ -117,12 +140,17 @@ export function createPool(capacity: number): SimPool {
     generation: new Uint32Array(capacity),
     maxRadius: 4,
     end: 0,
+    pieceEnd: 0,
+    shadows: false,
+    ropes: [],
+    mesh: new Float32Array(0),
+    meshVertices: 0,
     time: 0,
     steps: 0,
   };
 }
 
-/** Write a built burst into the ring. Returns the [first, count] ranges used. */
+/** Write built pieces into the ring. Returns the [first, count] ranges used. */
 export function spawn(pool: SimPool, data: Float32Array): [number, number][] {
   const total = Math.min(data.length / STRIDE, pool.capacity);
   const ranges: [number, number][] = [];
@@ -142,7 +170,8 @@ export function spawn(pool: SimPool, data: Float32Array): [number, number][] {
       pool.state[q + SVY] = pool.params[p + VY]!;
       pool.generation[i]!++;
       pool.maxRadius = Math.max(pool.maxRadius, pool.params[p + W]! * RADIUS);
-      pool.end = Math.max(pool.end, pool.params[p + DELAY]! + pool.params[p + LIFE]!);
+      pool.pieceEnd = Math.max(pool.pieceEnd, pool.params[p + DELAY]! + pool.params[p + LIFE]!);
+      if (pool.params[p + SHADOW]! > 0) pool.shadows = true;
     }
     ranges.push([first, count]);
     pool.writes.push([first, count]);
@@ -150,6 +179,7 @@ export function spawn(pool: SimPool, data: Float32Array): [number, number][] {
     read += count;
     left -= count;
   }
+  pool.end = Math.max(pool.end, pool.pieceEnd);
   return ranges;
 }
 
@@ -169,6 +199,10 @@ export function reset(pool: SimPool): void {
   pool.writes = [[0, pool.capacity]];
   pool.head = 0;
   pool.end = 0;
+  pool.pieceEnd = 0;
+  pool.shadows = false;
+  pool.ropes = [];
+  pool.meshVertices = 0;
   pool.maxRadius = 4;
 }
 
@@ -189,6 +223,44 @@ export function gridFor(pool: SimPool): Grid {
     cell *= 1.5;
   }
   return { cell, cols, rows };
+}
+
+/** Result of `puffAir`: the air's velocity, and how firmly it grips (0…1+). */
+export const WAKE = { x: 0, y: 0, grip: 0 };
+
+/**
+ * The air stirred up at (x, y): each puff is a jet along its own velocity
+ * with a little return flow at its flanks, plus (for a burst) a blast outward.
+ * Puffs spread and die away over `PUFF_LIFE`.
+ */
+export function puffAir(env: SimEnv, x: number, y: number, time: number): void {
+  let jx = 0;
+  let jy = 0;
+  let grip = 0;
+  const u = env.puffs;
+  for (let i = 0; i < env.puffCount; i++) {
+    const o = i * PUFF_STRIDE;
+    const age = time - u[o + 4]!;
+    if (age < 0 || age > PUFF_LIFE) continue;
+    const vx = u[o + 2]!;
+    const vy = u[o + 3]!;
+    const drift = 0.3 * (1 - Math.exp(-2 * age));
+    const dx = x - (u[o]! + vx * drift);
+    const dy = y - (u[o + 1]! + vy * drift);
+    const radius = u[o + 5]! * (1 + 0.6 * age);
+    const far = (dx * dx + dy * dy) / (radius * radius);
+    if (far > 4) continue;
+    const g = Math.exp(-far) * Math.exp(-2.2 * age);
+    const side = (vx * dy - vy * dx) / ((Math.hypot(vx, vy) + 1) * radius);
+    const jet = g * (1 - 1.3 * side * side);
+    const blast = (u[o + 6]! * g * 2) / radius;
+    jx += vx * jet + dx * blast;
+    jy += vy * jet + dy * blast;
+    grip += g;
+  }
+  WAKE.x = jx;
+  WAKE.y = jy;
+  WAKE.grip = grip;
 }
 
 let heads = new Int32Array(0);
@@ -235,30 +307,60 @@ export function step(pool: SimPool, time: number): void {
     let rest = s[q + SREST]!;
     const r = d[p + W]! * RADIUS;
 
-    // Gravity and drag, integrated exactly over the step.
+    // The air here: the turbulent field, plus whatever has been stirred up.
+    const scale = d[p + AIR_SCALE]!;
+    airFlow(x / scale, y / scale, time * d[p + AIR_SPEED]!);
+    const turbulence = d[p + TURB]!;
+    const wx = AIR.x * turbulence;
+    const wy = AIR.y * turbulence;
+    puffAir(env, x, y, time);
+    if (WAKE.grip > 0) {
+      if (Math.hypot(WAKE.x, WAKE.y) > 25) rest = 0;
+      const pull = Math.min(1, WAKE.grip) * Math.min(1, dt * 12);
+      vx += (WAKE.x / WAKE.grip - vx) * pull;
+      vy += (WAKE.y / WAKE.grip - vy) * pull;
+    }
+
+    // Gravity and drag against that air, integrated exactly over the step.
+    // Drag is split: a part that acts in every direction, and a larger part
+    // that acts only along the face normal. Their average over all
+    // orientations is the plain `drag`, so flutter does not change how fast
+    // a cloud falls, only how each piece gets there.
     const k = d[p + DRAG]!;
-    const decay = Math.exp(-k * dt);
-    const tvx = d[p + AX]! / k;
-    const tvy = d[p + AY]! / k;
+    const lift = d[p + FLUTTER]! * (1 - rest);
+    const kt = k * (1 - 0.5 * lift);
+    const decay = Math.exp(-kt * dt);
+    const tvx = wx + d[p + AX]! / kt;
+    const tvy = wy + d[p + AY]! / kt;
     vx = tvx + (vx - tvx) * decay;
     vy = tvy + (vy - tvy) * decay;
-
-    // The pointer drags nearby pieces along with it and pushes them aside.
-    if (env.pointerActive) {
-      const dx = x - env.pointerX;
-      const dy = y - env.pointerY;
-      const dist = Math.hypot(dx, dy);
-      if (dist < env.pointerRadius) {
-        const f = (1 - dist / env.pointerRadius) ** 2 * env.pointerStrength;
-        const pull = Math.min(1, f * dt * 14);
-        vx += (env.pointerVX - vx) * pull;
-        vy += (env.pointerVY - vy) * pull;
-        if (dist > 1e-3) {
-          vx += (dx / dist) * f * 260 * dt;
-          vy += (dy / dist) * f * 260 * dt;
-        }
-        if (Math.hypot(env.pointerVX, env.pointerVY) > 20) rest = 0;
-      }
+    let airspeed = 1;
+    if (lift > 0) {
+      // n(phase) = P + C cos + S sin, the same decomposition the analytic glide uses.
+      const qx = d[p + QX]!;
+      const qy = d[p + QY]!;
+      const qz = d[p + QZ]!;
+      const qw = d[p + QW]!;
+      const n0x = 2 * (qx * qz + qy * qw);
+      const n0y = 2 * (qy * qz - qx * qw);
+      const n0z = 1 - 2 * (qx * qx + qy * qy);
+      const ux = d[p + AXIS_X]!;
+      const uy = d[p + AXIS_Y]!;
+      const uz = d[p + AXIS_Z]!;
+      const along = ux * n0x + uy * n0y + uz * n0z;
+      const phase = s[q + SPHASE]!;
+      const cos = Math.cos(phase);
+      const sin = Math.sin(phase);
+      const nx = ux * along + (n0x - ux * along) * cos + (uy * n0z - uz * n0y) * sin;
+      const ny = uy * along + (n0y - uy * along) * cos + (uz * n0x - ux * n0z) * sin;
+      const rx = vx - wx;
+      const ry = vy - wy;
+      const press = (rx * nx + ry * ny) * (1 - Math.exp(-1.5 * lift * k * dt));
+      vx -= press * nx;
+      vy -= press * ny;
+      // Air rushing past is what keeps a piece turning.
+      const terminal = Math.hypot(d[p + AX]!, d[p + AY]!) / k;
+      if (terminal > 1) airspeed = 1 + lift * (Math.min(2, Math.max(0.3, Math.hypot(rx, ry) / terminal)) - 1);
     }
 
     const damp = 1 - rest * 0.6;
@@ -364,7 +466,7 @@ export function step(pool: SimPool, time: number): void {
     s[q + SY] = y;
     s[q + SVX] = vx;
     s[q + SVY] = vy;
-    s[q + SPHASE] = s[q + SPHASE]! + d[p + TUMBLE]! * dt * (1 - rest);
+    s[q + SPHASE] = s[q + SPHASE]! + d[p + TUMBLE]! * dt * (1 - rest) * airspeed;
     s[q + SREST] = rest;
   }
 }

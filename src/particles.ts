@@ -1,10 +1,11 @@
+import { AIR, airShift } from './air';
 import type { RGBA } from './color';
 import type { ResolvedOptions } from './defaults';
 import { pick, type Rng } from './rng';
 import type { Shape } from './shapes';
 import type { Material } from './types';
 
-// A particle is 40 floats describing its entire flight. In the default
+// A particle is 48 floats describing its entire flight. In the default
 // (analytic) mode nothing is integrated frame by frame: position, orientation
 // and opacity are closed-form functions of time, evaluated in the vertex
 // shader on the GPU tiers or by `evaluate` here for Canvas 2D. That makes
@@ -12,8 +13,8 @@ import type { Material } from './types';
 //
 // `shaders/core.ts` mirrors the maths in this file; keep the two in step.
 
-/** Floats per particle (ten vec4 vertex attributes). */
-export const STRIDE = 40;
+/** Floats per particle (twelve vec4 vertex attributes). */
+export const STRIDE = 48;
 
 // a0
 export const OX = 0; //         origin (px)
@@ -65,6 +66,16 @@ export const SEED = 36; //      per-particle random in [0, 1)
 export const LENGTH = 37; //    streamer length (px)
 export const CURL = 38; //      streamer wave amplitude (px)
 export const BLUR = 39; //      depth-of-field strength
+// a10
+export const FLUTTER = 40; //   how strongly the air pushes on the face (0–1)
+export const BEND = 41; //      curl of the paper (rad)
+export const TURB = 42; //      response to turbulent air (px/s)
+export const SHADOW = 43; //    strength of the shadow cast on what it lands on
+// a11
+export const AIR_SCALE = 44; // size of the gusts and eddies (1 = default)
+export const AIR_SPEED = 45; // how fast the air churns (1 = default)
+export const SHINE = 46; //     brightness of highlights and reflections
+export const SHADOW_SIZE = 47; // shadow radius multiplier
 
 /** Floats of mutable state per simulated particle (two vec4s). */
 export const STATE_STRIDE = 8;
@@ -82,6 +93,8 @@ export const MIN_DRAG = 0.1;
 export const FOCAL = 900;
 /** Segments along a streamer. */
 export const RIBBON_SEGMENTS = 20;
+/** Height (px) above a surface at which a piece's shadow starts to show. */
+export const SHADOW_REACH = 170;
 /** Seconds a piece takes to settle flat once it has landed. */
 const SETTLE_TIME = 0.25;
 /** How far back a resting piece is tilted (rad), as if seen from slightly above. */
@@ -115,7 +128,7 @@ export interface BuildContext {
   delay: number;
   /** Edges to land on (analytic mode). */
   surfaces?: readonly Surface[];
-  /** Build for the stateful simulation: no depth, landing or streamers. */
+  /** Build for the stateful simulation: no depth or landing; streamers become ropes. */
   simulated?: boolean;
 }
 
@@ -128,6 +141,8 @@ export interface BuiltParticles {
   end: number;
   /** Longest single lifetime in seconds. */
   maxLife: number;
+  /** Whether any piece casts a shadow, so renderers can skip the pass. */
+  shadows: boolean;
 }
 
 export function buildParticles(count: number, o: ResolvedOptions, c: BuildContext): BuiltParticles {
@@ -141,6 +156,7 @@ export function buildParticles(count: number, o: ResolvedOptions, c: BuildContex
   let end = 0;
   let maxLife = 0;
   let ribbons = 0;
+  let shadows = false;
 
   for (let i = 0; i < count; i++) {
     const p = i * STRIDE;
@@ -164,7 +180,7 @@ export function buildParticles(count: number, o: ResolvedOptions, c: BuildContex
     d[p + FADE] = Math.max(o.fade, 1e-4);
 
     const shape = c.shapes[Math.floor(rng() * c.shapes.length)]!;
-    const isRibbon = shape.streamer && !sim;
+    const isRibbon = !!shape.streamer;
     const size = pick(o.size, rng) * o.scale;
     if (isRibbon) {
       ribbon[i] = 1;
@@ -219,6 +235,13 @@ export function buildParticles(count: number, o: ResolvedOptions, c: BuildContex
     d[p + SWAY_AMP] = pick(o.sway, rng);
     d[p + SWAY_FREQ] = pick(o.swayFrequency, rng) * TAU;
     d[p + SWAY_PHASE] = rng() * TAU;
+    d[p + FLUTTER] = o.flat || isRibbon ? 0 : o.flutter;
+    d[p + BEND] = o.flat || isRibbon ? 0 : pick(o.bend, rng);
+    d[p + TURB] = o.turbulence;
+    d[p + AIR_SCALE] = Math.max(o.turbulenceScale, 0.05);
+    d[p + AIR_SPEED] = o.turbulenceSpeed;
+    d[p + SHINE] = o.shine;
+    d[p + SHADOW_SIZE] = o.shadowSize;
 
     const color = c.colors[Math.floor(rng() * c.colors.length)]!;
     d[p + R] = color[0];
@@ -240,7 +263,13 @@ export function buildParticles(count: number, o: ResolvedOptions, c: BuildContex
         d[p + LAND] = landed;
         life = landed + pick(o.rest, rng) / 1000;
         d[p + LIFE] = life;
+        d[p + SHADOW] = o.shadow;
+        if (o.shadow > 0) shadows = true;
       }
+    }
+    if (sim && !isRibbon && o.shadow > 0) {
+      d[p + SHADOW] = o.shadow;
+      shadows = true;
     }
     if (delay + life > end) end = delay + life;
     if (life > maxLife) maxLife = life;
@@ -250,33 +279,112 @@ export function buildParticles(count: number, o: ResolvedOptions, c: BuildContex
   // (the order barely changes in flight, so one sort at launch is enough);
   // streamers last. The simulation pool keeps launch order.
   const order = Array.from({ length: count }, (_, i) => i);
-  if (!sim) order.sort((a, b) => ribbon[a]! - ribbon[b]! || depthKey[a]! - depthKey[b]! || a - b);
+  if (sim) order.sort((a, b) => ribbon[a]! - ribbon[b]! || a - b);
+  else order.sort((a, b) => ribbon[a]! - ribbon[b]! || depthKey[a]! - depthKey[b]! || a - b);
   const data = new Float32Array(count * STRIDE);
   for (let i = 0; i < count; i++) {
     const from = order[i]! * STRIDE;
     data.set(scratch.subarray(from, from + STRIDE), i * STRIDE);
   }
-  return { data, count, quads: count - ribbons, end, maxLife };
+  return { data, count, quads: count - ribbons, end, maxLife, shadows };
 }
 
 // ── Flight ──────────────────────────────────────────────────────────────────
 
-function pathX(d: Float32Array, p: number, tm: number): number {
+/** Result of `pathAt`. */
+let PX = 0;
+let PY = 0;
+
+/**
+ * Where a piece is `tm` seconds after it spawned, before perspective. Three
+ * things are layered on the drag-and-gravity arc, each a closed form in time:
+ * the old sinusoidal sway, the glide of a tumbling plate, and the turbulent air.
+ */
+function pathAt(d: Float32Array, p: number, tm: number): void {
   const k = d[p + DRAG]!;
   const settle = 1 - Math.exp(-k * tm);
-  const term = d[p + AX]! / k;
-  return (
+  const ax = d[p + AX]!;
+  const ay = d[p + AY]!;
+  let x =
     d[p + OX]! +
-    term * tm +
-    ((d[p + VX]! - term) * settle) / k +
-    d[p + SWAY_AMP]! * settle * Math.sin(d[p + SWAY_FREQ]! * tm + d[p + SWAY_PHASE]!)
-  );
+    (ax / k) * tm +
+    ((d[p + VX]! - ax / k) * settle) / k +
+    d[p + SWAY_AMP]! * settle * Math.sin(d[p + SWAY_FREQ]! * tm + d[p + SWAY_PHASE]!);
+  let y = d[p + OY]! + (ay / k) * tm + ((d[p + VY]! - ay / k) * settle) / k;
+
+  const lift = d[p + FLUTTER]!;
+  if (lift > 0) {
+    glide(d, p, tm);
+    const amount = ((1.5 * lift) / (1 + lift) / k) * settle * settle;
+    x -= amount * (GX - (ax * tm) / 3);
+    y -= amount * (GY - (ay * tm) / 3);
+  }
+  const turbulence = d[p + TURB]!;
+  if (turbulence > 0) {
+    const scale = d[p + AIR_SCALE]!;
+    airShift(x / scale, y / scale, (tm + d[p + DELAY]!) * d[p + AIR_SPEED]!);
+    x += AIR.x * turbulence * settle;
+    y += AIR.y * turbulence * settle;
+  }
+  PX = x;
+  PY = y;
+}
+
+let GX = 0;
+let GY = 0;
+
+/**
+ * A falling plate is pushed along its own normal: air resists it face-on far
+ * more than edge-on. So a tilted piece slides sideways, a face-on piece hangs
+ * and an edge-on piece drops. Near terminal velocity that push is
+ * `(a·n) n`, and because the normal of a steadily tumbling piece is
+ * `n(t) = P + C cos ωt + S sin ωt`, its integral over time is exact. Writes
+ * `∫ (a·n) n dt` (x and y) to GX, GY.
+ */
+function glide(d: Float32Array, p: number, tm: number): void {
+  const qx = d[p + QX]!;
+  const qy = d[p + QY]!;
+  const qz = d[p + QZ]!;
+  const qw = d[p + QW]!;
+  const nx = 2 * (qx * qz + qy * qw);
+  const ny = 2 * (qy * qz - qx * qw);
+  const nz = 1 - 2 * (qx * qx + qy * qy);
+  const ux = d[p + AXIS_X]!;
+  const uy = d[p + AXIS_Y]!;
+  const uz = d[p + AXIS_Z]!;
+  const along = ux * nx + uy * ny + uz * nz;
+  const px = ux * along;
+  const py = uy * along;
+  const cx = nx - px;
+  const cy = ny - py;
+  const sx = uy * nz - uz * ny;
+  const sy = uz * nx - ux * nz;
+  const ax = d[p + AX]!;
+  const ay = d[p + AY]!;
+  const pa = px * ax + py * ay;
+  const ca = cx * ax + cy * ay;
+  const sa = sx * ax + sy * ay;
+  const w = Math.max(Math.abs(d[p + TUMBLE]!), 0.05);
+  const th = w * tm;
+  const sin = Math.sin(th);
+  const s1 = sin / w;
+  const s2 = (1 - Math.cos(th)) / w;
+  const h = Math.sin(2 * th) / (4 * w);
+  const s3 = (sin * sin) / (2 * w);
+  const even = tm * 0.5 + h;
+  const odd = tm * 0.5 - h;
+  GX = px * pa * tm + (px * ca + cx * pa) * s1 + (px * sa + sx * pa) * s2 + cx * ca * even + sx * sa * odd + (cx * sa + sx * ca) * s3;
+  GY = py * pa * tm + (py * ca + cy * pa) * s1 + (py * sa + sy * pa) * s2 + cy * ca * even + sy * sa * odd + (cy * sa + sy * ca) * s3;
+}
+
+function pathX(d: Float32Array, p: number, tm: number): number {
+  pathAt(d, p, tm);
+  return PX;
 }
 
 function pathY(d: Float32Array, p: number, tm: number): number {
-  const k = d[p + DRAG]!;
-  const term = d[p + AY]! / k;
-  return d[p + OY]! + term * tm + ((d[p + VY]! - term) * (1 - Math.exp(-k * tm))) / k;
+  pathAt(d, p, tm);
+  return PY;
 }
 
 function depthScale(d: Float32Array, p: number, tm: number): number {
@@ -343,10 +451,15 @@ export interface ParticleState {
   /** Size multiplier (growth and depth). */
   scale: number;
   alpha: number;
+  /** Shadow opacity (0 when there is none), centre and radius. */
+  shadow: number;
+  sx: number;
+  sy: number;
+  sr: number;
 }
 
 export function createState(): ParticleState {
-  return { x: 0, y: 0, a: 1, b: 0, c: 0, d: 1, nx: 0, ny: 0, nz: 1, scale: 1, alpha: 1 };
+  return { x: 0, y: 0, a: 1, b: 0, c: 0, d: 1, nx: 0, ny: 0, nz: 1, scale: 1, alpha: 1, shadow: 0, sx: 0, sy: 0, sr: 0 };
 }
 
 /** Orientation: tumble by `angle`, blend toward the resting pose by `settle`, then stretch along velocity. */
@@ -450,8 +563,9 @@ export function evaluate(d: Float32Array, index: number, time: number, out: Part
   const s = depthScale(d, p, tm);
   const ox = d[p + OX]!;
   const oy = d[p + OY]!;
-  out.x = ox + (pathX(d, p, tm) - ox) * s;
-  out.y = oy + (pathY(d, p, tm) - oy) * s;
+  pathAt(d, p, tm);
+  out.x = ox + (PX - ox) * s;
+  out.y = oy + (PY - oy) * s;
 
   const age = t / life;
   const pop = d[p + POP]!;
@@ -470,6 +584,16 @@ export function evaluate(d: Float32Array, index: number, time: number, out: Part
   }
   const settle = Math.min(1, Math.max(0, (t - land) / SETTLE_TIME));
   pose(d, p, d[p + TUMBLE]! * tm, settle, vx, vy, out.scale, out);
+
+  out.shadow = 0;
+  if (d[p + SHADOW]! > 0 && land < NEVER) {
+    let floor = out.y;
+    if (t < land) {
+      pathAt(d, p, land);
+      floor = oy + (PY - oy) * depthScale(d, p, land);
+    }
+    castShadow(d, p, out, floor, 0);
+  }
   return true;
 }
 
@@ -480,6 +604,7 @@ export function evaluateSim(
   index: number,
   time: number,
   out: ParticleState,
+  floorY = NEVER,
 ): boolean {
   const p = index * STRIDE;
   const q = index * STATE_STRIDE;
@@ -497,17 +622,37 @@ export function evaluateSim(
   out.scale = (1 + (d[p + END_SCALE]! - 1) * age) * (pop > 0 ? Math.min(1, t / pop) : 1);
   out.alpha = d[p + A]! * Math.min(1, (1 - age) / d[p + FADE]!);
   pose(d, p, state[q + SPHASE]!, rest, state[q + SVX]! * airborne, state[q + SVY]! * airborne, out.scale, out);
+  out.shadow = 0;
+  if (d[p + SHADOW]! > 0) castShadow(d, p, out, floorY, rest);
   return true;
+}
+
+/** The soft shadow a piece at `out` throws on a surface at height `floor`; `rest` pins it under the piece. */
+function castShadow(d: Float32Array, p: number, out: ParticleState, floor: number, rest: number): void {
+  let height = Math.max(floor - out.y, 0);
+  let near = 1 - smoothstep(0, SHADOW_REACH, height);
+  if (rest > 0.02) {
+    // Lying on something (which may not be the floor): the shadow is right underneath.
+    near = Math.max(rest, near * (1 - smoothstep(0, 12, height)));
+    height = 0;
+  }
+  const reach = Math.max(d[p + W]!, d[p + H]!) * out.scale * d[p + SHADOW_SIZE]!;
+  out.shadow = d[p + SHADOW]! * near * out.alpha;
+  out.sx = out.x + reach * 0.08 + height * 0.25;
+  out.sy = out.y + height + reach * 0.24;
+  out.sr = reach * (0.85 + height / 130);
 }
 
 // ── Shading ─────────────────────────────────────────────────────────────────
 
-const LX = -0.35;
-const LY = -0.6;
-const LZ = 0.72;
-const HX = -0.1887;
-const HY = -0.3235;
-const HZ = 0.9272;
+/** Where the light comes from by default: up and to the left, toward the viewer. */
+export const DEFAULT_LIGHT: readonly [number, number, number] = [-0.35, -0.6, 0.72];
+
+/** A unit vector toward a light `degrees` round the screen (90 = from above), raised toward the viewer. */
+export function lightFrom(degrees: number): [number, number, number] {
+  const a = (degrees * Math.PI) / 180;
+  return [Math.cos(a) * 0.694, -Math.sin(a) * 0.694, 0.72];
+}
 
 function smoothstep(lo: number, hi: number, x: number): number {
   const t = Math.min(1, Math.max(0, (x - lo) / (hi - lo)));
@@ -530,16 +675,25 @@ export function shade(
   material: number,
   amount: number,
   seed: number,
+  shine = 1,
+  light: readonly number[] = DEFAULT_LIGHT,
 ): void {
   const facing = nz < 0 ? -1 : 1;
   const fx = nx * facing;
   const fy = ny * facing;
   const fz = nz * facing;
+  const LX = light[0]!;
+  const LY = light[1]!;
+  const LZ = light[2]!;
+  const hn = 1 / Math.hypot(LX, LY, LZ + 1);
+  const HX = LX * hn;
+  const HY = LY * hn;
+  const HZ = (LZ + 1) * hn;
   const ndl = Math.min(1, Math.max(0, fx * LX + fy * LY + fz * LZ));
   const ndh = Math.min(1, Math.max(0, fx * HX + fy * HY + fz * HZ));
-  let light = 1 + amount * (ndl * 1.25 - 0.9);
-  if (facing < 0) light *= 1 - 0.25 * amount;
-  let add = amount * 0.6 * ndh ** 40;
+  let lit = 1 + amount * (ndl * 1.25 - 0.9);
+  if (facing < 0) lit *= 1 - 0.25 * amount;
+  let add = amount * 0.6 * shine * ndh ** 40;
 
   if (material === 1) {
     // foil: reflect the view ray into a simple sky-over-ground environment
@@ -547,25 +701,25 @@ export function shade(
     const rx = -2 * fz * fx;
     const env = smoothstep(-0.25, 0.55, -ry);
     const band = smoothstep(0.75, 1, Math.sin(rx * 9 + ry * 6 + seed * TAU) * 0.5 + 0.5);
-    light = 0.3 + env + 0.5 * band;
-    add = 1.6 * ndh ** 90;
+    lit = 0.35 + (env + 0.5 * band) * 1.15 * shine;
+    add = 1.6 * shine * ndh ** 90;
   } else if (material === 2) {
     const hue = fx * 1.7 + fy * 1.1 + seed;
     const k = 0.65 + 0.6 * ndl;
     r = (r + (0.5 + 0.5 * Math.cos(TAU * hue) - r) * 0.7) * k;
     g = (g + (0.5 + 0.5 * Math.cos(TAU * (hue + 0.33)) - g) * 0.7) * k;
     b = (b + (0.5 + 0.5 * Math.cos(TAU * (hue + 0.67)) - b) * 0.7) * k;
-    light = 1;
-    add = 0.8 * ndh ** 60;
+    lit = 1;
+    add = 0.8 * shine * ndh ** 60;
   } else if (material === 3) {
     const jx = fx + (((seed * 7919) % 1) - 0.5) * 1.2;
     const jy = fy + (((seed * 104729) % 1) - 0.5) * 1.2;
     const jn = Math.hypot(jx, jy, fz) || 1;
-    add += 2.5 * Math.min(1, Math.max(0, (jx * HX + jy * HY + fz * HZ) / jn)) ** 50;
+    add += 2.5 * shine * Math.min(1, Math.max(0, (jx * HX + jy * HY + fz * HZ) / jn)) ** 50;
   }
-  out[0] = Math.round(Math.min(1, r * light + add) * 255);
-  out[1] = Math.round(Math.min(1, g * light + add) * 255);
-  out[2] = Math.round(Math.min(1, b * light + add) * 255);
+  out[0] = Math.round(Math.min(1, r * lit + add) * 255);
+  out[1] = Math.round(Math.min(1, g * lit + add) * 255);
+  out[2] = Math.round(Math.min(1, b * lit + add) * 255);
 }
 
 // ── Streamers ───────────────────────────────────────────────────────────────

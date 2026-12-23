@@ -51,6 +51,8 @@
       label.slider output { font: 12px ui-monospace, monospace; color: var(--text); text-align: right; }
       input[type='range'] { width: 100%; accent-color: var(--accent); }
       .controls { display: grid; gap: 8px; }
+      .controls h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 10px 0 0; font-weight: 600; opacity: 0.7; }
+      .controls h3:first-child { margin-top: 0; }
       select { font: inherit; color: var(--text); background: oklch(28% 0.03 275); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
       pre { margin: 0; font: 12.5px/1.6 ui-monospace, monospace; color: oklch(86% 0.06 200); white-space: pre-wrap; overflow-wrap: anywhere; }
       .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
@@ -67,7 +69,7 @@
       <header>
         <div>
           <h1>coriando<span>li</span></h1>
-          <p>A confetti engine: paper that tumbles in 3D, foil and holographic materials, streamers, a scrubbable timeline, and a GPU simulation that piles up.</p>
+          <p>A confetti engine: paper that flutters and glides on turbulent air, mirror foil with HDR glints, streamers with rope physics, a scrubbable timeline, and a GPU simulation that piles up.</p>
         </div>
         <div class="badges">
           <span class="badge">renderer <b id="renderer">…</b></span>
@@ -91,10 +93,18 @@
               <button data-preset="pile">Pile up</button>
               <button data-preset="rain">Rain</button>
               <button data-preset="snow">Snow</button>
+              <button data-preset="foil">Foil</button>
+              <button data-preset="glitter">Glitter</button>
+              <button data-preset="flutter">Flutter drop</button>
+              <button data-preset="gale">Gale</button>
+              <button data-preset="popper">Party popper</button>
+              <button data-preset="goldRain">Gold rain</button>
+              <button data-preset="finale">Finale</button>
+              <button id="still">Still air (compare)</button>
               <button id="stress">50,000 pieces</button>
               <button id="clear">Clear</button>
             </div>
-            <p class="stage-hint">Click any empty part of the page to fire from the pointer. Simulated pieces (Pile up, or the Simulate toggle) land on the cards below and can be pushed around with the pointer.</p>
+            <p class="stage-hint">Click any empty part of the page to fire from the pointer. Simulated pieces (Pile up, or the Simulate toggle) land on the cards below, and moving the pointer stirs the air around them.</p>
           </section>
 
           <section>
@@ -147,6 +157,11 @@
           <section>
             <h2>Tweak</h2>
             <div class="controls" id="controls"></div>
+          </section>
+          <section>
+            <h2>Stage</h2>
+            <div class="controls" id="stage-controls"></div>
+            <p class="stage-hint">These apply to the whole stage at once, including what is already in the air.</p>
           </section>
           <section>
             <h2>Look</h2>

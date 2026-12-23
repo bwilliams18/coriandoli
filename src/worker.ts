@@ -5,7 +5,7 @@ import { Engine, type EngineInit } from './engine';
 // EngineLike interface itself.
 
 export type WorkerRequest = ['init', EngineInit] | [method: string, ...args: unknown[]];
-export type WorkerReply = ['ready', { kind: string | null; maxSize: number }] | ['lost'];
+export type WorkerReply = ['ready', { kind: string | null; maxSize: number; hdr: boolean }] | ['lost'];
 
 let engine: Engine | null = null;
 const reply = (message: WorkerReply) => (self as unknown as Worker).postMessage(message);

@@ -12,6 +12,8 @@ import {
   RIBBON_SEGMENTS,
   SEED,
   SHADE,
+  DEFAULT_LIGHT,
+  SHINE,
   STRIDE,
   TINT,
   W,
@@ -24,6 +26,8 @@ import {
   type ParticleState,
 } from '../particles';
 import { CELL, INNER, type AtlasData } from '../shapes';
+import { ROPE_VERTEX } from '../sim/rope';
+import type { SimPool } from '../sim/pool';
 import type { Burst, Frame, Renderer, RendererInit } from './renderer';
 
 interface PathEntry {
@@ -56,6 +60,7 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
   const head = createRibbonPoint();
   const tail = createRibbonPoint();
   const rgb = [0, 0, 0];
+  let light: readonly number[] = DEFAULT_LIGHT;
   let paths: (PathEntry | null | undefined)[] = [];
   let atlas: AtlasData | null = null;
   const fills = new Map<number, string>();
@@ -127,7 +132,7 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
     const id = d[p + CELL_ID]!;
     const entry = pathFor(id);
     if (entry) {
-      shade(rgb, d[p + R]!, d[p + G]!, d[p + B]!, s.nx, s.ny, s.nz, d[p + MATERIAL]!, d[p + SHADE]!, d[p + SEED]!);
+      shade(rgb, d[p + R]!, d[p + G]!, d[p + B]!, s.nx, s.ny, s.nz, d[p + MATERIAL]!, d[p + SHADE]!, d[p + SEED]!, d[p + SHINE]!, light);
       const kx = w / entry.vw;
       const ky = h / entry.vh;
       const a = s.a * kx;
@@ -157,6 +162,39 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
     }
   }
 
+  /** A flat dark ellipse: the nearest Canvas 2D gets to the shaders' soft shadow. */
+  function drawShadow(s: ParticleState, scale: number) {
+    c.setTransform(scale, 0, 0, scale, 0, 0);
+    c.globalAlpha = Math.min(1, s.shadow * 0.3);
+    c.fillStyle = '#000';
+    c.beginPath();
+    c.ellipse(s.sx, s.sy, s.sr * 0.7, s.sr * 0.35, 0, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  /** Simulated streamers arrive as a triangle strip; fill it a segment at a time. */
+  function drawRopes(pool: SimPool, scale: number) {
+    const m = pool.mesh;
+    c.setTransform(scale, 0, 0, scale, 0, 0);
+    for (let v = 1; v + 3 < pool.meshVertices; v += 2) {
+      const a = v * ROPE_VERTEX;
+      const b = a + ROPE_VERTEX;
+      const e = b + ROPE_VERTEX;
+      const f = e + ROPE_VERTEX;
+      // Skip the joins between streamers, which are zero-area by construction.
+      if (m[a + 2] !== -1 || m[b + 2] !== 1 || m[e + 2] !== -1 || m[f + 2] !== 1 || m[a + 12] !== m[f + 12]) continue;
+      shade(rgb, m[a + 8]!, m[a + 9]!, m[a + 10]!, m[a + 4]!, m[a + 5]!, m[a + 6]!, m[a + 7]!, m[a + 3]!, m[a + 12]!, m[a + 13]!, light);
+      c.globalAlpha = Math.min(1, m[a + 11]!);
+      c.fillStyle = fill(rgb[0]!, rgb[1]!, rgb[2]!);
+      c.beginPath();
+      c.moveTo(m[a]!, m[a + 1]!);
+      c.lineTo(m[b]!, m[b + 1]!);
+      c.lineTo(m[f]!, m[f + 1]!);
+      c.lineTo(m[e]!, m[e + 1]!);
+      c.fill();
+    }
+  }
+
   function drawRibbon(d: Float32Array, index: number, t: number, scale: number) {
     const p = index * STRIDE;
     const life = d[p + LIFE]!;
@@ -168,7 +206,7 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
     ribbonPoint(d, index, t, 0, a);
     for (let i = 1; i <= RIBBON_SEGMENTS; i++) {
       ribbonPoint(d, index, t, i / RIBBON_SEGMENTS, b);
-      shade(rgb, d[p + R]!, d[p + G]!, d[p + B]!, a.nx, a.ny, a.nz, d[p + MATERIAL]!, d[p + SHADE]!, d[p + SEED]!);
+      shade(rgb, d[p + R]!, d[p + G]!, d[p + B]!, a.nx, a.ny, a.nz, d[p + MATERIAL]!, d[p + SHADE]!, d[p + SEED]!, d[p + SHINE]!, light);
       c.fillStyle = fill(rgb[0]!, rgb[1]!, rgb[2]!);
       c.beginPath();
       c.moveTo(a.x - a.hx, a.y - a.hy);
@@ -184,6 +222,12 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
 
   function drawBurst(burst: Burst, time: number, scale: number, pw: number, ph: number) {
     const d = burst.data;
+    if (burst.shadows) {
+      for (let i = 0; i < burst.quads; i++) {
+        if (d[i * STRIDE + DELAY]! > burst.cutoff) continue;
+        if (evaluate(d, i, time, state) && state.shadow > 0.004) drawShadow(state, scale);
+      }
+    }
     for (let i = 0; i < burst.count; i++) {
       const p = i * STRIDE;
       if (d[p + DELAY]! > burst.cutoff) continue;
@@ -196,7 +240,9 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
     kind: 'canvas2d',
     maxSize: 8192,
     simulates: false,
+    hdr: false,
     render(frame: Frame) {
+      light = frame.light;
       const pw = canvas.width;
       const ph = canvas.height;
       c.setTransform(1, 0, 0, 1, 0, 0);
@@ -207,13 +253,22 @@ export function createCanvas2DRenderer(init: RendererInit): Renderer | null {
       c.imageSmoothingQuality = 'high';
       for (const burst of frame.bursts) drawBurst(burst, frame.clock - burst.start, scale, pw, ph);
       const sim = frame.sim;
-      if (sim) {
+      if (sim && frame.clock < sim.pieceEnd) {
+        const floorY = sim.env.floor ? frame.height : undefined;
+        if (sim.shadows) {
+          for (let i = 0; i < sim.capacity; i++) {
+            if (evaluateSim(sim.params, sim.state, i, frame.clock, state, floorY) && state.shadow > 0.004) {
+              drawShadow(state, scale);
+            }
+          }
+        }
         for (let i = 0; i < sim.capacity; i++) {
           if (evaluateSim(sim.params, sim.state, i, frame.clock, state)) {
             drawPiece(sim.params, i * STRIDE, state, scale, pw, ph);
           }
         }
       }
+      if (sim?.meshVertices) drawRopes(sim, scale);
       c.globalAlpha = 1;
     },
     release() {},

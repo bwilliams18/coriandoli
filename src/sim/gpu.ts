@@ -1,8 +1,12 @@
-import { AX, AY, DELAY, DRAG, LIFE, STRIDE, TUMBLE, W } from '../particles';
-import { CELL_CAPACITY, MAX_BOXES, OVERLAP, RADIUS, REST_SOLID } from './pool';
+import { AIR_WGSL } from '../air';
+import { AIR_SCALE, AIR_SPEED, AX, AXIS_X, AY, DELAY, DRAG, FLUTTER, LIFE, QX, STRIDE, TUMBLE, TURB, W } from '../particles';
+import { CELL_CAPACITY, MAX_BOXES, MAX_PUFFS, OVERLAP, PUFF_LIFE, RADIUS, REST_SOLID } from './pool';
 
 /** Bytes in the simulation uniform block. */
-export const SIM_UNIFORM_SIZE = 80 + MAX_BOXES * 16;
+export const SIM_UNIFORM_SIZE = 64 + MAX_BOXES * 16 + MAX_PUFFS * 32;
+/** Float offsets of the box and puff arrays within it. */
+export const SIM_BOXES_AT = 16;
+export const SIM_PUFFS_AT = 16 + MAX_BOXES * 4;
 
 // The simulation as a WebGPU compute shader: `step` in pool.ts, restated.
 // Each substep is two dispatches. `bin` drops every resting piece into a
@@ -14,11 +18,11 @@ struct SimUniforms {
   size: vec2f,
   time: f32,
   dt: f32,
-  pointer: vec4f,     // position, velocity
-  pointerCfg: vec4f,  // radius, strength, active
   cfg: vec4f,         // floor, walls, restitution, friction
   grid: vec4f,        // cell size, columns, rows, box count
+  air: vec4f,         // puff count
   boxes: array<vec4f, ${MAX_BOXES}>,
+  puffs: array<vec4f, ${MAX_PUFFS * 2}>,  // position + velocity, then birth, radius, blast
 };
 
 @group(0) @binding(0) var<uniform> su: SimUniforms;
@@ -27,6 +31,27 @@ struct SimUniforms {
 @group(0) @binding(3) var<storage, read_write> stateOut: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> cells: array<u32>;
+
+${AIR_WGSL}
+// The air stirred up at pos: xy is its velocity, z how firmly it grips. See puffAir in pool.ts.
+fn puffAir(pos: vec2f) -> vec3f {
+  var o = vec3f(0.0);
+  let count = u32(su.air.x);
+  for (var i = 0u; i < count; i++) {
+    let a = su.puffs[i * 2u];
+    let b = su.puffs[i * 2u + 1u];
+    let age = su.time - b.x;
+    if (age < 0.0 || age > ${PUFF_LIFE}) { continue; }
+    let d = pos - (a.xy + a.zw * 0.3 * (1.0 - exp(-2.0 * age)));
+    let radius = b.y * (1.0 + 0.6 * age);
+    let far = dot(d, d) / (radius * radius);
+    if (far > 4.0) { continue; }
+    let g = exp(-far) * exp(-2.2 * age);
+    let side = (a.z * d.y - a.w * d.x) / ((length(a.zw) + 1.0) * radius);
+    o += vec3f(a.zw * g * (1.0 - 1.3 * side * side) + d * (b.z * g * 2.0 / radius), g);
+  }
+  return o;
+}
 
 fn cellCoord(p: vec2f) -> vec2i {
   return clamp(vec2i(floor(p / su.grid.x)), vec2i(0, 0), vec2i(i32(su.grid.y) - 1, i32(su.grid.z) - 1));
@@ -68,21 +93,32 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
   let restitution = su.cfg.z;
   let slide = 1.0 - min(1.0, su.cfg.w * dt * 12.0);
 
-  // Gravity and drag, integrated exactly over the step.
-  let k = params[p + ${DRAG}u];
-  let terminal = vec2f(params[p + ${AX}u], params[p + ${AY}u]) / k;
-  vel = terminal + (vel - terminal) * exp(-k * dt);
+  // The air here: the turbulent field, plus whatever has been stirred up.
+  let wind = airFlow(pos / params[p + ${AIR_SCALE}u], su.time * params[p + ${AIR_SPEED}u]) * params[p + ${TURB}u];
+  let wake = puffAir(pos);
+  if (wake.z > 0.0) {
+    if (length(wake.xy) > 25.0) { rest = 0.0; }
+    vel += (wake.xy / wake.z - vel) * min(1.0, wake.z) * min(1.0, dt * 12.0);
+  }
 
-  // The pointer drags nearby pieces along with it and pushes them aside.
-  if (su.pointerCfg.z > 0.5) {
-    let away = pos - su.pointer.xy;
-    let dist = length(away);
-    if (dist < su.pointerCfg.x) {
-      let f = pow(1.0 - dist / su.pointerCfg.x, 2.0) * su.pointerCfg.y;
-      vel += (su.pointer.zw - vel) * min(1.0, f * dt * 14.0);
-      if (dist > 0.001) { vel += away / dist * f * 260.0 * dt; }
-      if (length(su.pointer.zw) > 20.0) { rest = 0.0; }
-    }
+  // Gravity and drag against that air; drag is stronger along the face normal. See pool.ts.
+  let k = params[p + ${DRAG}u];
+  let lift = params[p + ${FLUTTER}u] * (1.0 - rest);
+  let kt = k * (1.0 - 0.5 * lift);
+  let acc = vec2f(params[p + ${AX}u], params[p + ${AY}u]);
+  let terminal = wind + acc / kt;
+  vel = terminal + (vel - terminal) * exp(-kt * dt);
+  var airspeed = 1.0;
+  if (lift > 0.0) {
+    let q = vec4f(params[p + ${QX}u], params[p + ${QX + 1}u], params[p + ${QX + 2}u], params[p + ${QX + 3}u]);
+    let n0 = vec3f(2.0 * (q.x * q.z + q.y * q.w), 2.0 * (q.y * q.z - q.x * q.w), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    let axis = vec3f(params[p + ${AXIS_X}u], params[p + ${AXIS_X + 1}u], params[p + ${AXIS_X + 2}u]);
+    let along = axis * dot(axis, n0);
+    let n = along + (n0 - along) * cos(s1.x) + cross(axis, n0) * sin(s1.x);
+    let rel = vel - wind;
+    vel -= n.xy * dot(rel, n.xy) * (1.0 - exp(-1.5 * lift * k * dt));
+    let fall = length(acc) / k;
+    if (fall > 1.0) { airspeed = 1.0 + lift * (clamp(length(rel) / fall, 0.3, 2.0) - 1.0); }
   }
 
   vel *= 1.0 - rest * 0.6;
@@ -181,6 +217,6 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
     rest = max(0.0, rest - dt * 5.0);
   }
   stateOut[i * 2u] = vec4f(pos, vel);
-  stateOut[i * 2u + 1u] = vec4f(s1.x + params[p + ${TUMBLE}u] * dt * (1.0 - rest), rest, 0.0, 0.0);
+  stateOut[i * 2u + 1u] = vec4f(s1.x + params[p + ${TUMBLE}u] * dt * (1.0 - rest) * airspeed, rest, 0.0, 0.0);
 }
 `;

@@ -59,7 +59,15 @@ export interface ResolvedOptions {
   opacity: number;
   spin: Range;
   tumble: Range;
+  flutter: number;
+  turbulence: number;
+  turbulenceScale: number;
+  turbulenceSpeed: number;
+  shadowSize: number;
+  shine: number;
   sway: Range;
+  bend: Range;
+  shadow: number;
   swayFrequency: Range;
   shading: number;
   flat: boolean;
@@ -100,8 +108,16 @@ export const defaults: ResolvedOptions = {
   shapes: ['rect', 'rect', 'circle'],
   opacity: 1,
   spin: [-540, 540],
-  tumble: [1.2, 4.5],
-  sway: [4, 18],
+  tumble: [1, 5],
+  flutter: 0.75,
+  turbulence: 45,
+  turbulenceScale: 1,
+  turbulenceSpeed: 1,
+  shadowSize: 1,
+  shine: 1,
+  sway: [0, 5],
+  bend: [0.1, 0.55],
+  shadow: 0.55,
   swayFrequency: [0.6, 1.6],
   shading: 0.45,
   flat: false,

@@ -81,3 +81,8 @@ export function supportsP3(): boolean {
     return false;
   }
 }
+
+/** Whether the display can show colours brighter than standard white. */
+export function supportsHDR(): boolean {
+  return typeof matchMedia === 'function' && matchMedia('(dynamic-range: high)').matches;
+}

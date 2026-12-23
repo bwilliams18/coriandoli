@@ -3,7 +3,9 @@ import type { AnyCanvas, Burst, Renderer, RendererInit } from './renderers/rende
 import { createWebGL2Renderer } from './renderers/webgl2';
 import { createWebGPURenderer } from './renderers/webgpu';
 import type { AtlasData } from './shapes';
+import { DEFAULT_LIGHT, STRIDE } from './particles';
 import { MAX_STEPS, SIM_DT, createPool, kill, reset, spawn, step, type SimEnv, type SimPool } from './sim/pool';
+import { buildRopeMesh, killRopes, spawnRopes, stepRopes } from './sim/rope';
 import type { ColorSpace, RendererKind } from './types';
 
 // The engine draws. It owns a canvas, a renderer, the bursts in the air and
@@ -32,11 +34,15 @@ export interface EngineInit {
   /** Renderers not to try (after one has failed on this stage). */
   exclude: readonly RendererKind[];
   simCapacity: number;
+  /** Ask for an HDR canvas (the stage has checked the display can show one). */
+  hdr: boolean;
 }
 
 export interface EngineInfo {
   kind: RendererKind | null;
   maxSize: number;
+  /** Whether highlights can exceed white. */
+  hdr: boolean;
 }
 
 /** What a stage needs from an engine, local or in a worker. */
@@ -50,10 +56,13 @@ export interface EngineLike {
   setCutoff(id: number, cutoff: number): void;
   setClock(clock: ClockState): void;
   resize(width: number, height: number, pixelWidth: number, pixelHeight: number): void;
-  simSpawn(id: number, data: Float32Array): void;
+  /** `data` holds `quads` flat pieces, then streamers. */
+  simSpawn(id: number, data: Float32Array, quads: number): void;
   simKill(id: number): void;
   simEnv(env: Partial<SimEnv>): void;
   simClear(): void;
+  /** Where the light is (a unit vector) and how bright HDR highlights may be. */
+  setLook(light: readonly number[], headroom: number): void;
   /** Draw one frame now. `catchUp` lets the simulation run as many steps as the clock demands. */
   draw(catchUp?: boolean): void;
   /** Start or stop drawing every frame. */
@@ -93,6 +102,7 @@ export class Engine implements EngineLike {
     const options: RendererInit = {
       canvas: init.canvas,
       colorSpace: init.colorSpace,
+      hdr: init.hdr,
       atlas: () => this.#atlas!,
       onLost: () => this.#lost(),
     };
@@ -112,11 +122,11 @@ export class Engine implements EngineLike {
     }
     if (this.#destroyed) {
       renderer?.destroy();
-      return { kind: null, maxSize: 0 };
+      return { kind: null, maxSize: 0, hdr: false };
     }
     this.#renderer = renderer;
     if (this.#running) this.#schedule();
-    return { kind: renderer?.kind ?? null, maxSize: renderer?.maxSize ?? 0 };
+    return { kind: renderer?.kind ?? null, maxSize: renderer?.maxSize ?? 0, hdr: renderer?.hdr ?? false };
   }
 
   #lost(): void {
@@ -164,11 +174,12 @@ export class Engine implements EngineLike {
     }
   }
 
-  simSpawn(id: number, data: Float32Array): void {
+  simSpawn(id: number, data: Float32Array, quads: number): void {
     const pool = (this.#pool ??= createPool(this.#simCapacity));
     const clock = clockAt(this.#clock);
     if (clock >= pool.end) pool.time = clock; // waking from idle: nothing to catch up on
-    const ranges = spawn(pool, data);
+    const ranges = spawn(pool, data.subarray(0, quads * STRIDE));
+    spawnRopes(pool, id, data.subarray(quads * STRIDE));
     const generations = ranges.map(([first, count]) => pool.generation.slice(first, first + count));
     this.#simBatches.set(id, { ranges, generations });
   }
@@ -178,6 +189,7 @@ export class Engine implements EngineLike {
     if (!batch || !this.#pool) return;
     this.#simBatches.delete(id);
     kill(this.#pool, batch.ranges, batch.generations);
+    killRopes(this.#pool, id);
   }
 
   simEnv(env: Partial<SimEnv>): void {
@@ -187,6 +199,14 @@ export class Engine implements EngineLike {
   simClear(): void {
     this.#simBatches.clear();
     if (this.#pool) reset(this.#pool);
+  }
+
+  #light: readonly number[] = DEFAULT_LIGHT;
+  #headroom = 3;
+  setLook(light: readonly number[], headroom: number): void {
+    this.#light = light;
+    this.#headroom = headroom;
+    if (!this.#raf) this.draw();
   }
 
   draw(catchUp = false): void {
@@ -204,16 +224,27 @@ export class Engine implements EngineLike {
         pool.time = clock - MAX_STEPS * SIM_DT;
         steps = MAX_STEPS;
       }
-      if (renderer.simulates) {
-        pool.time += steps * SIM_DT;
-        pool.steps += steps;
-      } else {
-        for (; steps > 0; steps--) step(pool, (pool.time += SIM_DT));
+      // Flat pieces step on the GPU where the renderer can; streamers always step here.
+      const pieces = clock < pool.pieceEnd;
+      if (renderer.simulates && pieces) pool.steps += steps;
+      for (; steps > 0; steps--) {
+        pool.time += SIM_DT;
+        if (pieces && !renderer.simulates) step(pool, pool.time);
+        if (pool.ropes.length) stepRopes(pool, pool.time);
       }
+      buildRopeMesh(pool, clock);
     } else if (pool && this.#simBatches.size) {
       this.simClear();
     }
-    renderer.render({ bursts: this.#bursts, sim, clock, width: this.#width, height: this.#height });
+    renderer.render({
+      bursts: this.#bursts,
+      sim,
+      clock,
+      width: this.#width,
+      height: this.#height,
+      light: this.#light,
+      headroom: this.#headroom,
+    });
   }
 
   run(on: boolean): void {

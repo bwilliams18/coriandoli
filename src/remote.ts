@@ -35,7 +35,7 @@ export class RemoteEngine implements EngineLike {
     this.ready = new Promise<EngineInfo>((resolve) => {
       const fail = () => {
         if (this.#dead) return;
-        resolve({ kind: null, maxSize: 0 });
+        resolve({ kind: null, maxSize: 0, hdr: false });
         this.#fail();
       };
       const timer = setTimeout(fail, WORKER_TIMEOUT);
@@ -45,7 +45,7 @@ export class RemoteEngine implements EngineLike {
         const [type, info] = event.data;
         if (type === 'ready') {
           clearTimeout(timer);
-          if (info!.kind) resolve({ kind: info!.kind as RendererKind, maxSize: info!.maxSize });
+          if (info!.kind) resolve({ kind: info!.kind as RendererKind, maxSize: info!.maxSize, hdr: !!info!.hdr });
           else fail();
         } else if (type === 'lost') {
           this.#fail();
@@ -92,8 +92,8 @@ export class RemoteEngine implements EngineLike {
   resize(width: number, height: number, pixelWidth: number, pixelHeight: number): void {
     this.#send('resize', width, height, pixelWidth, pixelHeight);
   }
-  simSpawn(id: number, data: Float32Array): void {
-    this.#send('simSpawn', id, data);
+  simSpawn(id: number, data: Float32Array, quads: number): void {
+    this.#send('simSpawn', id, data, quads);
   }
   simKill(id: number): void {
     this.#send('simKill', id);
@@ -103,6 +103,9 @@ export class RemoteEngine implements EngineLike {
   }
   simClear(): void {
     this.#send('simClear');
+  }
+  setLook(light: readonly number[], headroom: number): void {
+    this.#send('setLook', light, headroom);
   }
   draw(catchUp?: boolean): void {
     this.#send('draw', catchUp);

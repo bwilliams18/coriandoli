@@ -1,12 +1,12 @@
-import { parseColor, supportsP3 } from './color';
+import { parseColor, supportsHDR, supportsP3 } from './color';
 import { mergeOptions, type ResolvedOptions } from './defaults';
 import { Engine, clockAt, wallNow, type ClockState, type EngineInfo, type EngineLike } from './engine';
-import { NEVER, buildParticles, type BuiltParticles, type Surface } from './particles';
+import { NEVER, buildParticles, lightFrom, type BuiltParticles, type Surface } from './particles';
 import { RemoteEngine, supportsWorker } from './remote';
 import type { Burst } from './renderers/renderer';
 import { createRng, randomSeed, scaleRange, type Rng } from './rng';
 import { atlasData, atlasVersion, resolveShape } from './shapes';
-import { MAX_BOXES } from './sim/pool';
+import { MAX_BOXES, MAX_PUFFS, PUFF_LIFE, PUFF_STRIDE } from './sim/pool';
 import type {
   BurstOptions,
   ColorSpace,
@@ -101,7 +101,7 @@ export class ConfettiStage {
   #observer: ResizeObserver | null = null;
 
   #engine: EngineLike | null = null;
-  #info: EngineInfo = { kind: null, maxSize: 8192 };
+  #info: EngineInfo = { kind: null, maxSize: 8192, hdr: false };
   #remote = false;
   #excluded: RendererKind[] = [];
   #atlasSent = -1;
@@ -127,7 +127,10 @@ export class ConfettiStage {
 
   #simEnabled = false;
   #colliders: readonly Element[] = [];
-  #pointer = { x: 0, y: 0, lastX: 0, lastY: 0, lastTime: 0, vx: 0, vy: 0, inside: false, seen: false };
+  #pointer = { x: 0, y: 0, lastX: 0, lastY: 0, lastTime: 0, vx: 0, vy: 0, inside: false, seen: false, puffX: 0, puffY: 0, puffTime: 0 };
+  /** Disturbances in the air: x, y, velocity x, y, birth, radius, blast. */
+  #puffs: number[][] = [];
+  #hdrWanted = false;
   #listeners = new AbortController();
 
   constructor(options: StageOptions = {}) {
@@ -144,6 +147,7 @@ export class ConfettiStage {
     this.#colliders = options.simulation?.colliders ?? [];
     const wantP3 = options.colorSpace === 'display-p3' || (options.colorSpace !== 'srgb' && supportsP3());
     this.#colorSpace = wantP3 ? 'display-p3' : 'srgb';
+    this.#hdrWanted = options.hdr === true || (options.hdr !== false && supportsHDR());
 
     if (options.canvas) {
       this.canvas = options.canvas;
@@ -178,6 +182,35 @@ export class ConfettiStage {
   /** The colour space confetti is drawn in. */
   get colorSpace(): ColorSpace {
     return this.#colorSpace;
+  }
+
+  /** Whether highlights can be drawn brighter than white (an HDR display, on WebGPU). */
+  get hdr(): boolean {
+    return this.#info.hdr;
+  }
+
+  /**
+   * Change the lighting or the simulation's settings on a running stage:
+   * `light`, `hdrHeadroom`, and anything under `simulation` except
+   * `maxParticles`.
+   */
+  set(options: Pick<StageOptions, 'light' | 'hdrHeadroom' | 'simulation'>): void {
+    const simulation = { ...this.#options.simulation, ...options.simulation };
+    this.#options = { ...this.#options, ...options, simulation };
+    if (options.simulation?.colliders) this.#colliders = options.simulation.colliders;
+    this.#sendLook();
+    if (this.#simEnabled) {
+      this.#engine?.simEnv({
+        floor: simulation.floor ?? true,
+        walls: simulation.walls ?? false,
+        restitution: simulation.restitution ?? 0.2,
+        friction: simulation.friction ?? 0.5,
+      });
+    }
+  }
+
+  #sendLook(): void {
+    this.#engine?.setLook(lightFrom(this.#options.light ?? 120), this.#options.hdrHeadroom ?? 3);
   }
 
   get mode(): 'live' | 'timeline' {
@@ -620,6 +653,7 @@ export class ConfettiStage {
       renderer: this.#options.renderer ?? 'auto',
       exclude: this.#excluded,
       simCapacity: Math.max(64, Math.round(this.#options.simulation?.maxParticles ?? 20000)),
+      hdr: this.#hdrWanted,
     };
     let engine: EngineLike | null = null;
     if (useWorker) {
@@ -643,6 +677,7 @@ export class ConfettiStage {
       for (const { burst } of this.#tracked.values()) engine.add(burst);
     }
     engine.setClock(this.#clock);
+    this.#sendLook();
     if (this.#width) this.#measure();
     this.#simEnabled = false;
 
@@ -672,7 +707,7 @@ export class ConfettiStage {
     for (const batch of [...this.#sims.values()]) this.#removeSim(batch);
 
     if (!this.#ownsCanvas) {
-      this.#info = { kind: null, maxSize: 8192 };
+      this.#info = { kind: null, maxSize: 8192, hdr: false };
       this.clear();
       return;
     }
@@ -680,7 +715,7 @@ export class ConfettiStage {
     // renderers; a renderer that was running and died is not tried again.
     if (lostKind) this.#excluded.push(lostKind);
     else if (!wasRemote) return;
-    this.#info = { kind: null, maxSize: 8192 };
+    this.#info = { kind: null, maxSize: 8192, hdr: false };
     this.#replaceCanvas();
     this.ready = this.#boot(false);
   }
@@ -845,6 +880,7 @@ export class ConfettiStage {
       data: built.data,
       count: built.count,
       quads: built.quads,
+      shadows: built.shadows,
       start,
       cutoff: NEVER,
     };
@@ -932,7 +968,14 @@ export class ConfettiStage {
     const batch: SimBatch = { id: this.#nextId++, end: built.end, finish };
     this.#sims.set(batch.id, batch);
     this.#syncAtlas();
-    this.#engine.simSpawn(batch.id, built.data);
+    this.#engine.simSpawn(batch.id, built.data, built.quads);
+    if (spawnWindow < 0.05 && count >= 20) {
+      // A burst shoves the air outward, so its cloud billows and nearby pieces are blown about.
+      const [x, y, w, h] = this.#box(o.origin);
+      const speed = typeof o.velocity === 'number' ? o.velocity : (o.velocity[0] + o.velocity[1]) / 2;
+      const blast = this.#options.simulation?.blast ?? 1;
+      if (blast > 0) this.#puffs.push([x + w / 2, y + h / 2, 0, 0, start, 130, blast * Math.min(420, Math.max(60, speed * 0.16))]);
+    }
     return batch;
   }
 
@@ -947,14 +990,11 @@ export class ConfettiStage {
     if (this.#simEnabled) return;
     this.#simEnabled = true;
     const sim = this.#options.simulation ?? {};
-    const pointer = typeof sim.pointer === 'object' ? sim.pointer : {};
     this.#engine?.simEnv({
       floor: sim.floor ?? true,
       walls: sim.walls ?? false,
       restitution: sim.restitution ?? 0.2,
       friction: sim.friction ?? 0.5,
-      pointerRadius: pointer.radius ?? 90,
-      pointerStrength: pointer.strength ?? 1,
     });
     if (sim.pointer === false || this.#pointer.seen) return;
     this.#pointer.seen = true;
@@ -988,21 +1028,34 @@ export class ConfettiStage {
     p.lastY = y;
     p.lastTime = wall;
 
+    // A moving pointer stirs the air: it leaves a trail of puffs that carry pieces along.
+    const now = this.#now();
+    const sim = this.#options.simulation ?? {};
+    if (sim.pointer !== false && p.inside) {
+      const tune = typeof sim.pointer === 'object' ? sim.pointer : {};
+      const radius = tune.radius ?? 90;
+      const speed = Math.hypot(p.vx, p.vy);
+      const moved = Math.hypot(x - p.puffX, y - p.puffY);
+      if (speed > 40 && (moved > radius * 0.4 || now - p.puffTime > 0.08)) {
+        // Air moves slower than the hand that pushes it.
+        const k = ((tune.strength ?? 1) * Math.min(speed * 0.6, 1100)) / speed;
+        this.#puffs.push([x, y, p.vx * k, p.vy * k, now, radius * 0.75, 0]);
+        p.puffX = x;
+        p.puffY = y;
+        p.puffTime = now;
+      }
+    }
+    this.#puffs = this.#puffs.filter((puff) => now - puff[4]! < PUFF_LIFE).slice(-MAX_PUFFS);
+    const puffs = new Float32Array(MAX_PUFFS * PUFF_STRIDE);
+    this.#puffs.forEach((puff, i) => puffs.set(puff, i * PUFF_STRIDE));
+
     const boxes = new Float32Array(MAX_BOXES * 4);
     const count = Math.min(this.#colliders.length, MAX_BOXES);
     for (let i = 0; i < count; i++) {
       const r = this.#colliders[i]!.getBoundingClientRect();
       boxes.set([r.left - stage.left, r.top - stage.top, r.right - stage.left, r.bottom - stage.top], i * 4);
     }
-    this.#engine.simEnv({
-      pointerX: x,
-      pointerY: y,
-      pointerVX: p.vx,
-      pointerVY: p.vy,
-      pointerActive: p.inside,
-      boxes,
-      boxCount: count,
-    });
+    this.#engine.simEnv({ boxes, boxCount: count, puffs, puffCount: this.#puffs.length });
   }
 
   // ── Bookkeeping loop ──────────────────────────────────────────────────────

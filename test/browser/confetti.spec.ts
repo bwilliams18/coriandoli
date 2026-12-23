@@ -362,3 +362,94 @@ test('an inline stage stays inside its element', async ({ page }) => {
   });
   expect(result).toEqual({ parent: true, same: true, position: 'absolute' });
 });
+
+test('simulated streamers fly, then come down and lie on the floor', async ({ page }, info) => {
+  await open(page);
+  for (const kind of KINDS) {
+    const result = await page.evaluate(async (kind) => {
+      const stage = window.lib.createConfetti({
+        renderer: kind,
+        worker: false,
+        maxPixelRatio: 1,
+        simulation: { walls: true, pointer: false },
+      });
+      const got = await stage.ready;
+      if (got !== kind) return (stage.destroy(), null);
+      stage.pause();
+      stage.burst({
+        seed: 5,
+        count: 40,
+        shapes: ['streamer'],
+        simulate: true,
+        lifetime: 60000,
+        origin: { x: 0.5, y: 0.95 },
+        spread: 70,
+        velocity: [1400, 2400],
+        velocityScale: 1,
+        scale: 2,
+        reducedMotion: 'ignore',
+      });
+      await window.settle();
+      const rows = (grid: number[]) =>
+        Array.from({ length: 6 }, (_, y) => {
+          let sum = 0;
+          for (let x = 0; x < 8; x++) sum += grid[(y * 8 + x) * 4]!;
+          return sum / 8;
+        });
+      for (let i = 0; i < 8; i++) stage.step(0.1);
+      const flying = rows(await window.snap(stage, 8, 6));
+      for (let i = 0; i < 140; i++) stage.step(0.1);
+      const landed = rows(await window.snap(stage, 8, 6));
+      stage.destroy();
+      return { flying, landed };
+    }, kind);
+    if (!result) continue;
+    const show = (rows: number[]) => rows.map((v) => v.toFixed(4)).join(' ');
+    info.annotations.push({ type: 'ropes', description: `${kind}: flying ${show(result.flying)} | landed ${show(result.landed)}` });
+    const aloft = result.flying.slice(0, 5).reduce((a, b) => a + b, 0);
+    expect(aloft, `${kind}: streamers in the air`).toBeGreaterThan(0.004);
+    expect(result.landed.slice(0, 4).reduce((a, b) => a + b, 0), `${kind}: nothing left in the air`).toBeLessThan(0.0005);
+    expect(result.landed[5]!, `${kind}: streamers on the floor`).toBeGreaterThan(0.001);
+  }
+});
+
+test('landing pieces cast a shadow on every renderer', async ({ page }, info) => {
+  await open(page);
+  for (const kind of KINDS) {
+    const result = await page.evaluate(async (kind) => {
+      const ink = async (shadow: number) => {
+        const stage = window.lib.createConfetti({ renderer: kind, worker: false, maxPixelRatio: 1, colorSpace: 'srgb' });
+        const got = await stage.ready;
+        if (got !== kind) return (stage.destroy(), null);
+        stage.pause();
+        stage.burst({
+          seed: 12,
+          count: 30,
+          size: [14, 20],
+          landOn: ['floor'],
+          origin: { x: 0.5, y: 0.8 },
+          spread: 150,
+          velocity: [300, 1100],
+          velocityScale: 1,
+          rest: 20000,
+          lifetime: 30000,
+          shadow,
+          blur: 0,
+          reducedMotion: 'ignore',
+        });
+        await window.settle();
+        stage.step(6);
+        const grid = await window.snap(stage, 8, 6);
+        stage.destroy();
+        return grid.reduce((sum, v, i) => (i % 4 === 0 ? sum + v : sum), 0);
+      };
+      const without = await ink(0);
+      const withShadow = await ink(1);
+      return without === null || withShadow === null ? null : { without, withShadow };
+    }, kind);
+    if (!result) continue;
+    info.annotations.push({ type: 'shadow', description: `${kind}: ${result.without.toFixed(4)} → ${result.withShadow.toFixed(4)}` });
+    expect(result.without, `${kind}: pieces on the floor`).toBeGreaterThan(0.01);
+    expect(result.withShadow, `${kind}: shadows add ink`).toBeGreaterThan(result.without * 1.03);
+  }
+});

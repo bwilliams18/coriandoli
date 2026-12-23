@@ -123,7 +123,7 @@ describe('buildParticles', () => {
 });
 
 describe('evaluate', () => {
-  const calm = mergeOptions({ depth: 0, motionBlur: 0, sway: 0, lifetime: 5000 });
+  const calm = mergeOptions({ depth: 0, motionBlur: 0, sway: 0, flutter: 0, turbulence: 0, lifetime: 5000 });
 
   it('matches a numerically integrated trajectory', () => {
     const { data } = buildParticles(20, calm, context(11));
@@ -162,7 +162,7 @@ describe('evaluate', () => {
   });
 
   it('settles at terminal velocity gravity ÷ drag', () => {
-    const o = mergeOptions({ sway: 0, depth: 0, lifetime: 20000, drag: 3, gravity: 600 });
+    const o = mergeOptions({ sway: 0, flutter: 0, turbulence: 0, depth: 0, lifetime: 20000, drag: 3, gravity: 600 });
     const { data } = buildParticles(1, o, context(4));
     const a = createState();
     const b = createState();
