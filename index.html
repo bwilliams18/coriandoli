@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>coriandoli playground</title>
+    <style>
+      :root {
+        --bg: oklch(17% 0.02 275);
+        --panel: oklch(22% 0.025 275);
+        --line: oklch(32% 0.03 275);
+        --text: oklch(95% 0.01 275);
+        --dim: oklch(70% 0.03 275);
+        --accent: oklch(74% 0.19 330);
+        font: 15px/1.5 ui-sans-serif, system-ui, sans-serif;
+        color: var(--text);
+        background: var(--bg);
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; }
+      main { max-width: 1120px; margin: 0 auto; padding: 48px 24px 96px; }
+      header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px; }
+      h1 { font-size: 44px; line-height: 1; margin: 0; letter-spacing: -0.03em; }
+      h1 span { color: var(--accent); }
+      h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 0 0 12px; font-weight: 600; }
+      p { color: var(--dim); margin: 8px 0 0; max-width: 60ch; }
+      .badges { display: flex; gap: 8px; flex: none; font: 12px ui-monospace, monospace; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      /* Counters keep a fixed width, so a growing number never reflows the row. */
+      #particles { display: inline-block; min-width: 7ch; text-align: right; }
+      #fps { display: inline-block; min-width: 3ch; text-align: right; }
+      header > div:first-child { flex: 1 1 320px; min-width: 0; }
+      @media (max-width: 560px) { .badges { flex-wrap: wrap; } }
+      .badge { border: 1px solid var(--line); border-radius: 99px; padding: 4px 10px; color: var(--dim); }
+      .badge b { color: var(--text); font-weight: 600; }
+      .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 24px; margin-top: 32px; }
+      @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+      section { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
+      .stack { display: grid; gap: 24px; align-content: start; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; }
+      button {
+        font: inherit; color: var(--text); background: oklch(28% 0.03 275); border: 1px solid var(--line);
+        border-radius: 10px; padding: 8px 14px; cursor: pointer; transition: background 0.15s, transform 0.1s;
+      }
+      button:hover { background: oklch(33% 0.04 275); }
+      button:active { transform: scale(0.97); }
+      button.primary { background: var(--accent); border-color: transparent; color: oklch(18% 0.05 330); font-weight: 650; padding: 10px 20px; }
+      button.primary:hover { background: oklch(80% 0.19 330); }
+      button[aria-pressed='true'] { border-color: var(--accent); background: oklch(30% 0.07 330); }
+      label.slider { display: grid; grid-template-columns: 96px 1fr 52px; align-items: center; gap: 10px; font-size: 13px; color: var(--dim); }
+      label.slider output { font: 12px ui-monospace, monospace; color: var(--text); text-align: right; }
+      input[type='range'] { width: 100%; accent-color: var(--accent); }
+      .controls { display: grid; gap: 8px; }
+      select { font: inherit; color: var(--text); background: oklch(28% 0.03 275); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+      pre { margin: 0; font: 12.5px/1.6 ui-monospace, monospace; color: oklch(86% 0.06 200); white-space: pre-wrap; overflow-wrap: anywhere; }
+      .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+      @media (max-width: 560px) { .cards { grid-template-columns: 1fr; } }
+      .card { border: 1px solid var(--line); border-radius: 14px; padding: 18px; min-height: 220px; display: flex; flex-direction: column; justify-content: space-between; background: oklch(19% 0.02 275); overflow: hidden; }
+      .card strong { display: block; font-size: 16px; }
+      .card small { color: var(--dim); }
+      .stage-hint { color: var(--dim); font-size: 13px; margin-top: 12px; }
+      .stats { font: 12px ui-monospace, monospace; color: var(--dim); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>coriando<span>li</span></h1>
+          <p>A confetti engine: paper that tumbles in 3D, foil and holographic materials, streamers, a scrubbable timeline, and a GPU simulation that piles up.</p>
+        </div>
+        <div class="badges">
+          <span class="badge">renderer <b id="renderer">…</b></span>
+          <span class="badge">colour <b id="colorspace">…</b></span>
+          <span class="badge stats"><b id="particles">0</b> particles · <b id="fps">–</b> fps</span>
+        </div>
+      </header>
+
+      <div class="grid">
+        <div class="stack">
+          <section>
+            <h2>Fire</h2>
+            <div class="row">
+              <button class="primary" id="fire">Fire with these settings</button>
+              <button data-preset="cannons">Cannons</button>
+              <button data-preset="fireworks">Fireworks</button>
+              <button data-preset="stars">Stars</button>
+              <button data-preset="emoji">Emoji</button>
+              <button data-preset="stream">Stream</button>
+              <button data-preset="streamers">Streamers</button>
+              <button data-preset="pile">Pile up</button>
+              <button data-preset="rain">Rain</button>
+              <button data-preset="snow">Snow</button>
+              <button id="stress">50,000 pieces</button>
+              <button id="clear">Clear</button>
+            </div>
+            <p class="stage-hint">Click any empty part of the page to fire from the pointer. Simulated pieces (Pile up, or the Simulate toggle) land on the cards below and can be pushed around with the pointer.</p>
+          </section>
+
+          <section>
+            <h2>Inside a component</h2>
+            <div class="cards">
+              <div class="card" id="card-inline">
+                <div><strong>Inline stage</strong><small>Canvas lives inside the card and is clipped to its rounded corners.</small></div>
+                <div class="row"><button id="like">♥ Like</button></div>
+              </div>
+              <div class="card" id="card-top">
+                <div><strong>Top-layer stage</strong><small>Tracks the card's box from the browser's top layer; the card's DOM is untouched.</small></div>
+                <div class="row"><button id="ship">Ship it</button></div>
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <h2>Timeline</h2>
+            <div class="card" id="card-timeline" style="min-height: 240px">
+              <div><strong>Scrub it</strong><small>A timeline stage: a choreographed sequence you can seek, play backwards, bind to scroll, or export frame by frame.</small></div>
+            </div>
+            <div class="controls" style="margin-top: 12px">
+              <label class="slider" style="grid-template-columns: 96px 1fr 64px">Playhead <input type="range" id="scrub" min="0" max="1000" value="0" /><output id="scrub-time">0 ms</output></label>
+              <div class="row">
+                <button id="tl-play">Play</button>
+                <button id="tl-scroll" aria-pressed="false">Scrub with page scroll</button>
+                <button id="tl-record">Record video</button>
+                <span class="stage-hint" id="tl-status" style="margin: 0; align-self: center"></span>
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <h2>No JavaScript needed</h2>
+            <div class="row">
+              <button data-confetti>data-confetti</button>
+              <button data-confetti="stars">data-confetti="stars"</button>
+              <button id="element-trigger">&lt;confetti-burst for&gt;</button>
+              <confetti-burst for="element-trigger" count="90" colors="gold, white, hotpink" material="foil"></confetti-burst>
+            </div>
+          </section>
+
+          <section>
+            <h2>Code</h2>
+            <pre id="code"></pre>
+          </section>
+        </div>
+
+        <div class="stack">
+          <section>
+            <h2>Tweak</h2>
+            <div class="controls" id="controls"></div>
+          </section>
+          <section>
+            <h2>Look</h2>
+            <div class="controls">
+              <label class="slider" style="grid-template-columns: 96px 1fr">Palette <select id="palette"></select></label>
+              <div class="row" id="shapes"></div>
+              <div class="row" id="materials"></div>
+              <div class="row">
+                <button id="flat" aria-pressed="false">Flat</button>
+                <button id="land" aria-pressed="false">Land on floor</button>
+                <button id="simulate" aria-pressed="false">Simulate</button>
+                <button id="pause" aria-pressed="false">Pause</button>
+                <button id="slowmo" aria-pressed="false">Slow motion</button>
+              </div>
+              <label class="slider" style="grid-template-columns: 96px 1fr">Renderer <select id="kind"></select></label>
+              <div class="row"><button id="worker" aria-pressed="true">Render in a worker</button></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="/demo/main.ts"></script>
+  </body>
+</html>

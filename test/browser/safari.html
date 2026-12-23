@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>coriandoli worker check</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 14px ui-monospace, monospace; }
+      #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 8px; height: 70%; box-sizing: border-box; }
+      .box { border: 1px solid #555; position: relative; overflow: hidden; }
+      .box span { position: absolute; left: 6px; top: 6px; z-index: 5; white-space: pre; background: #000a; padding: 2px 4px; }
+      #ua { padding: 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="grid"></div>
+    <div id="ua"></div>
+    <script type="module">
+      import { createConfetti } from '/src/index.ts';
+      document.getElementById('ua').textContent = navigator.userAgent;
+      const cases = [
+        ['webgpu', true], ['webgl2', true], ['canvas2d', true], ['auto', false],
+      ];
+      for (const [renderer, worker] of cases) {
+        const box = document.createElement('div');
+        box.className = 'box';
+        const label = document.createElement('span');
+        box.append(label);
+        document.getElementById('grid').append(box);
+        const stage = createConfetti({ target: box, renderer, worker });
+        const kind = await stage.ready;
+        const fire = () => stage.burst({ count: 150, size: [10, 18], velocityScale: 1, velocity: [200, 600], lifetime: [1800, 2200], reducedMotion: 'ignore' });
+        fire();
+        setInterval(fire, 1200);
+        // Read back what the page-side canvas is showing, as a second opinion to the eye.
+        const probe = document.createElement('canvas');
+        const ctx = probe.getContext('2d', { willReadFrequently: true });
+        let seen = 0, checks = 0;
+        setInterval(() => {
+          const c = stage.canvas;
+          probe.width = 64; probe.height = 64;
+          let lit = 0;
+          try {
+            ctx.drawImage(c, 0, 0, 64, 64);
+            const d = ctx.getImageData(0, 0, 64, 64).data;
+            for (let i = 3; i < d.length; i += 4) if (d[i] > 0) lit++;
+          } catch (e) { lit = -1; }
+          checks++;
+          if (lit > 0) seen++;
+          label.textContent = `asked ${renderer}${worker ? ' + worker' : ''}\ngot ${kind}, worker=${stage.worker}\nreadback lit ${seen}/${checks}`;
+        }, 400);
+      }
+    </script>
+  </body>
+</html>
